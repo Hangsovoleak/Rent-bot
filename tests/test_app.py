@@ -78,7 +78,8 @@ class FakeTelegram(BaseRequest):
 def message(text):
     body = {"message_id": 2, "date": 0, "chat": CHAT, "from": USER, "text": text}
     if text.startswith("/"):
-        body["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text)}]
+        cmd = text.split()[0]
+        body["entities"] = [{"type": "bot_command", "offset": 0, "length": len(cmd)}]
     return {"message": body}
 
 
@@ -119,7 +120,7 @@ def run(updates, monkeypatch, allowed=(1,)):
 def test_add_room_bill_then_tap_under_photo(monkeypatch):
     calls = run([tap("room:add"), message("a02"), message("Sok"), message("-"), message("35"),
                  message("1"), message("50"), tap("bill:room:2026-12:A02"), message("60"),
-                 tap("bill:month:2026-12", photo=True)], monkeypatch)
+                 tap("bill:keep_people"), tap("bill:month:2026-12", photo=True)], monkeypatch)
     assert db.get_room("A02")["last_elec_meter"] == 60
     assert "sendPhoto" in calls and calls[-1] == "sendMessage"
 
@@ -393,3 +394,160 @@ def test_migration_adds_tenant_seq_to_legacy_tables(tmp_path, monkeypatch):
     db.move_in_tenant("A01", "Vanna", "099", 40.0, 1, 5)
     assert db.billing_block_reason("A01", "2026-12") is not None
     assert db.get_invoice_by_room_month("A01", "2026-12")["tenant_name"] == "Dara"
+
+
+def test_parse_bill_args_all_formats_and_invalid():
+    ym = "2026-12"
+    assert bot.parse_bill_args(["a02", "1965"], ym) == ("A02", ym, None, 1965, None)
+    assert bot.parse_bill_args(["A02", "1960", "1965"], ym) == ("A02", ym, 1960, 1965, None)
+    assert bot.parse_bill_args(["A02", "1960", "1965", "2"], ym) == ("A02", ym, 1960, 1965, 2)
+    assert bot.parse_bill_args(["A02", "2026-11", "1960", "1965"], ym) == (
+        "A02", "2026-11", 1960, 1965, None
+    )
+    assert bot.parse_bill_args(["A02", "2026-11", "1960", "1965", "3"], ym) == (
+        "A02", "2026-11", 1960, 1965, 3
+    )
+    for bad in [
+        [],
+        ["A02"],
+        ["A02", "1965", "1966", "2", "extra", "more"],
+        ["bad room", "1965"],
+        ["A02", "-5"],
+        ["A02", "12.5"],
+        ["A02", "2026-13", "1960", "1965", "2"],
+        ["A02", "2026-12", "1965"],
+    ]:
+        with pytest.raises(ValueError):
+            bot.parse_bill_args(bad, ym)
+
+
+def test_guided_bill_one_and_two_numbers_and_custom_people(monkeypatch):
+    db.upsert_room("A01", "Dara", "012", 30, 2, 1960, 5000, 1500)
+
+    # 1-number meter input uses saved old meter (1960), custom people count (3) updates water total
+    calls = run([tap("bill:room:2026-12:A01"), message("1965"), message("3")], monkeypatch)
+    assert "sendPhoto" in calls
+    inv = db.get_invoice_by_room_month("A01", "2026-12")
+    assert (inv["prev_meter"], inv["curr_meter"], inv["elec_kwh"]) == (1960, 1965, 5)
+    assert inv["elec_total_khr"] == 7500
+    assert (inv["occupants"], inv["water_total_khr"]) == (3, 15000)
+    assert inv["total_khr"] == 22500
+    assert db.get_room("A01")["occupants"] == 3
+    assert db.get_room("A01")["last_elec_meter"] == 1965
+
+    # 2-number meter input overrides old meter (1950 -> 1970) and rejects new < old first
+    calls = run_with_params([
+        tap("bill:room:2026-12:A01"),
+        message("1970 1960"),
+        message("1950 1970"),
+        tap("bill:keep_people"),
+    ], monkeypatch)
+    assert any("មិនអាចតូចជាង" in p.get("text", "") for _, p in calls)
+    inv2 = db.get_invoice_by_room_month("A01", "2026-12")
+    assert (inv2["prev_meter"], inv2["curr_meter"], inv2["elec_kwh"]) == (1950, 1970, 20)
+    assert inv2["elec_total_khr"] == 30000
+    assert inv2["water_total_khr"] == 15000
+    assert inv2["total_khr"] == 45000
+
+
+def test_slash_bill_shorthand_math_and_rejection(monkeypatch):
+    ym = date.today().strftime("%Y-%m")
+    db.upsert_room("A02", "Sok", "011", 40, 1, 1960, 5000, 1500)
+
+    # Rejects invalid syntax with Khmer usage hint
+    calls = run_with_params([message("/bill A02")], monkeypatch)
+    assert "/bill A02 1965" in calls[-1][1]["text"]
+
+    # Rejects new_meter < old_meter
+    calls = run_with_params([message("/bill A02 1960 1955")], monkeypatch)
+    assert "មិនអាចតូចជាង" in calls[-1][1]["text"]
+    assert db.get_invoice_by_room_month("A02", ym) is None
+
+    # Valid full shorthand
+    calls = run([message("/bill A02 1960 1965 2")], monkeypatch)
+    assert "sendPhoto" in calls
+    inv = db.get_invoice_by_room_month("A02", ym)
+    assert (inv["prev_meter"], inv["curr_meter"], inv["elec_kwh"]) == (1960, 1965, 5)
+    assert (inv["elec_total_khr"], inv["water_total_khr"], inv["total_khr"]) == (7500, 10000, 17500)
+    assert inv["total_usd"] == 40.0
+
+
+def test_paid_command_and_tenant_seq_protection(monkeypatch):
+    ym = date.today().strftime("%Y-%m")
+    db.upsert_room("A02", "Dara", "012", 30, 2, 100, 5000, 1500)
+    run([message("/bill A02 110")], monkeypatch)
+    old_inv = db.get_invoice_by_room_month("A02", ym)
+    assert old_inv["status"] == "UNPAID"
+
+    # Vacate & move in new tenant with lower meter; /bill for same month must be blocked
+    db.vacate_room("A02")
+    db.move_in_tenant("A02", "Vanna", "099", 35, 1, 5)
+    calls = run_with_params([message(f"/bill A02 {ym} 5 12 1")], monkeypatch)
+    assert "អ្នកជួលមុន" in calls[-1][1]["text"]
+    assert db.get_invoice_by_id(old_inv["id"]) == old_inv
+
+    # /paid A02 marks the existing invoice PAID and sends receipt PNG
+    calls = run_with_params([message("/paid A02")], monkeypatch)
+    assert any(name == "sendPhoto" for name, _ in calls)
+    paid = db.get_invoice_by_id(old_inv["id"])
+    assert paid["status"] == "PAID"
+    assert paid["tenant_name"] == "Dara"
+
+    # /paid with no args shows empty unpaid message
+    calls = run_with_params([message("/paid")], monkeypatch)
+    assert "គ្មានវិក្កយបត្រមិនទាន់បង់" in calls[-1][1]["text"]
+
+
+def test_summary_command_totals_and_cancel_and_command_menu(monkeypatch):
+    db.upsert_room("A01", "Dara", "012", 30, 2, 100, 5000, 1500)
+    db.upsert_room("A02", "Sok", "011", 40, 1, 200, 5000, 1500)
+    inv1 = db.create_or_update_invoice("A01", "2026-12", 110)  # $30 + 25,000 ៛
+    db.create_or_update_invoice("A02", "2026-12", 204)         # $40 + 11,000 ៛
+    db.mark_invoice_paid(inv1["id"])
+
+    s = db.summarize_month("2026-12")
+    assert s == {
+        "month": "2026-12",
+        "billed_count": 2,
+        "paid_count": 1,
+        "unpaid_count": 1,
+        "collected_usd": 30.0,
+        "collected_khr": 25000,
+        "remaining_usd": 40.0,
+        "remaining_khr": 11000,
+    }
+
+    calls = run_with_params([message("/summary 2026-12")], monkeypatch)
+    text = calls[-1][1]["text"]
+    assert "$30.00" in text and "25,000 ៛" in text
+    assert "$40.00" in text and "11,000 ៛" in text
+
+    # /unpaid lists only A02 with a 1-tap confirm button
+    unpaid_calls = run_with_params([message("/unpaid 2026-12")], monkeypatch)
+    markup = json.dumps(unpaid_calls[-1][1]["reply_markup"])
+    inv2 = db.get_invoice_by_room_month("A02", "2026-12")
+    assert f"pay:confirm:{inv2['id']}" in markup
+    assert f"pay:confirm:{inv1['id']}" not in markup
+
+    # /cancel exits pending billing conversation
+    run([tap("bill:room:2026-12:A02"), message("/cancel"), message("999")], monkeypatch)
+    assert db.get_invoice_by_room_month("A02", "2026-12")["curr_meter"] == 204
+
+    # /start lists slash commands
+    start_calls = run_with_params([message("/start")], monkeypatch)
+    start_text = start_calls[-1][1]["text"]
+    for cmd in ("/bill", "/paid", "/unpaid", "/rooms", "/summary", "/cancel"):
+        assert cmd in start_text
+
+    # post_init registers Telegram command menu
+    recorded = {}
+
+    class DummyBot:
+        async def set_my_commands(self, cmds):
+            recorded["cmds"] = [c.command for c in cmds]
+
+    class DummyApp:
+        bot = DummyBot()
+
+    asyncio.run(bot.post_init(DummyApp()))
+    assert recorded["cmds"] == ["start", "bill", "paid", "unpaid", "rooms", "summary", "cancel"]

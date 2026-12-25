@@ -226,6 +226,26 @@ def list_unpaid_invoices(month: str) -> list[dict[str, Any]]:
     return _all("SELECT * FROM invoices WHERE billing_month=? AND status!='PAID' ORDER BY room_no", month)
 
 
+def summarize_month(month: str) -> dict[str, Any]:
+    """Monthly billed, paid, and remaining totals with USD and KHR kept separate."""
+    invs = list_invoices_by_month(month)
+    paid_count = sum(1 for i in invs if i["status"] == "PAID")
+    collected_usd = round(sum(i["paid_usd"] for i in invs), 2)
+    collected_khr = sum(i["paid_khr"] for i in invs)
+    remaining_usd = round(sum(max(0.0, i["total_usd"] - i["paid_usd"]) for i in invs), 2)
+    remaining_khr = sum(max(0, i["total_khr"] - i["paid_khr"]) for i in invs)
+    return {
+        "month": month,
+        "billed_count": len(invs),
+        "paid_count": paid_count,
+        "unpaid_count": len(invs) - paid_count,
+        "collected_usd": collected_usd,
+        "collected_khr": collected_khr,
+        "remaining_usd": remaining_usd,
+        "remaining_khr": remaining_khr,
+    }
+
+
 def billing_block_reason(room_no: str, month: str) -> str | None:
     """Why this room/month must not be billed or re-billed, or None if allowed."""
     room = get_room(room_no)
@@ -243,7 +263,13 @@ def billing_block_reason(room_no: str, month: str) -> str | None:
     return None
 
 
-def create_or_update_invoice(room_no: str, month: str, new_meter: int) -> dict[str, Any]:
+def create_or_update_invoice(
+    room_no: str,
+    month: str,
+    new_meter: int,
+    prev_meter_override: int | None = None,
+    occupants_override: int | None = None,
+) -> dict[str, Any]:
     room = get_room(room_no)
     if not room:
         raise ValueError(f"រកមិនឃើញបន្ទប់ {room_no}។")
@@ -251,18 +277,32 @@ def create_or_update_invoice(room_no: str, month: str, new_meter: int) -> dict[s
         raise ValueError(reason)
 
     existing = get_invoice_by_room_month(room["room_no"], month)
-    # Re-billing the same month keeps the original previous reading.
-    prev = existing["prev_meter"] if existing else room["last_elec_meter"]
+    # Re-billing the same month keeps the original previous reading unless overridden.
+    if prev_meter_override is not None:
+        if prev_meter_override < 0:
+            raise ValueError("លេខកុងទ័រចាស់មិនអាចតិចជាង 0 បានទេ។")
+        prev = prev_meter_override
+    else:
+        prev = existing["prev_meter"] if existing else room["last_elec_meter"]
+    if new_meter < 0:
+        raise ValueError("លេខកុងទ័រថ្មីមិនអាចតិចជាង 0 បានទេ។")
     if new_meter < prev:
         raise ValueError(f"លេខកុងទ័រថ្មី ({new_meter}) មិនអាចតូចជាងលេខចាស់ ({prev}) បានទេ។")
 
+    if occupants_override is not None:
+        if occupants_override < 0:
+            raise ValueError("ចំនួនអ្នកស្នាក់នៅមិនអាចតិចជាង 0 បានទេ។")
+        occupants = occupants_override
+    else:
+        occupants = room["occupants"]
+
     kwh = new_meter - prev
-    water = room["occupants"] * room["water_rate_khr"]
+    water = occupants * room["water_rate_khr"]
     elec = kwh * room["elec_rate_khr"]
     data = {
         "issue_date": date.today().isoformat(),
         "tenant_name": room["tenant_name"], "tenant_phone": room["tenant_phone"],
-        "rent_usd": room["rent_usd"], "occupants": room["occupants"],
+        "rent_usd": room["rent_usd"], "occupants": occupants,
         "water_rate_khr": room["water_rate_khr"], "water_total_khr": water,
         "prev_meter": prev, "curr_meter": new_meter, "elec_kwh": kwh,
         "elec_rate_khr": room["elec_rate_khr"], "elec_total_khr": elec,
@@ -282,8 +322,10 @@ def create_or_update_invoice(room_no: str, month: str, new_meter: int) -> dict[s
             invoice_id = conn.execute(
                 f"INSERT INTO invoices ({','.join(data)}) VALUES ({marks})", tuple(data.values())
             ).lastrowid
-        conn.execute("UPDATE rooms SET last_elec_meter=?, updated_at=? WHERE room_no=?",
-                     (new_meter, _now(), room["room_no"]))
+        conn.execute(
+            "UPDATE rooms SET last_elec_meter=?, occupants=?, updated_at=? WHERE room_no=?",
+            (new_meter, occupants, _now(), room["room_no"]),
+        )
     return get_invoice_by_id(invoice_id)
 
 

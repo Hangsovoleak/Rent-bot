@@ -8,7 +8,7 @@ import warnings
 from datetime import date
 
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 from telegram.helpers import escape_markdown
@@ -24,9 +24,33 @@ log = logging.getLogger("rent-bot")
 
 ALLOWED_USERS = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(" ", "").split(",")
                  if x.isdigit()}
-ROOM_NO, ROOM_TENANT, ROOM_PHONE, ROOM_RENT, ROOM_OCCUPANTS, ROOM_METER, BILL_METER, RATE_WATER, RATE_ELEC = range(9)
+(ROOM_NO, ROOM_TENANT, ROOM_PHONE, ROOM_RENT, ROOM_OCCUPANTS, ROOM_METER,
+ BILL_METER, BILL_PEOPLE, RATE_WATER, RATE_ELEC) = range(10)
 END = ConversationHandler.END
 renderer = ReceiptRenderer()
+
+MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+ROOM_RE = re.compile(r"^[A-Z0-9-]{1,10}$")
+UINT_RE = re.compile(r"^\d+$")
+
+COMMANDS = [
+    BotCommand("start", "ម៉ឺនុយដើម និងបញ្ជីពាក្យបញ្ជា"),
+    BotCommand("bill", "គិតលុយប្រចាំខែ (ភ្លើង និងទឹក)"),
+    BotCommand("paid", "បញ្ជាក់បន្ទប់បានបង់ប្រាក់"),
+    BotCommand("unpaid", "មើលបន្ទប់មិនទាន់បង់ប្រាក់"),
+    BotCommand("rooms", "គ្រប់គ្រងបន្ទប់ (បន្ថែម / កែប្រែ / ចូល-ចេញ)"),
+    BotCommand("summary", "សង្ខេបចំណូលប្រចាំខែ"),
+    BotCommand("cancel", "បោះបង់ការបញ្ចូលទិន្នន័យ"),
+]
+
+BILL_USAGE = (
+    "⚠️ ទម្រង់ពាក្យបញ្ជា /bill មិនត្រឹមត្រូវទេ។ សូមប្រើ៖\n"
+    "• /bill — ជ្រើសបន្ទប់តាមម៉ឺនុយ\n"
+    "• /bill A02 1965\n"
+    "• /bill A02 1960 1965\n"
+    "• /bill A02 1960 1965 2\n"
+    "• /bill A02 2026-12 1960 1965 2"
+)
 
 
 # ---------- helpers ----------
@@ -65,8 +89,45 @@ def month_row(prefix: str, ym: str) -> list:
             Btn("ខែបន្ទាប់ ▶", callback_data=f"{prefix}:month:{shift_month(ym, 1)}")]
 
 
+def current_month() -> str:
+    return date.today().strftime("%Y-%m")
+
+
+def _parse_uint(s: str) -> int:
+    if not UINT_RE.fullmatch(s):
+        raise ValueError
+    return int(s)
+
+
+def parse_bill_args(
+    args: list[str], default_month: str | None = None
+) -> tuple[str, str, int | None, int, int | None]:
+    """Parse /bill shorthand into (room_no, month, old_meter, new_meter, people)."""
+    month = default_month or current_month()
+    if len(args) not in (2, 3, 4, 5):
+        raise ValueError(BILL_USAGE)
+    room_no = args[0].strip().upper()
+    if not ROOM_RE.fullmatch(room_no):
+        raise ValueError(BILL_USAGE)
+    try:
+        if len(args) == 2:
+            return room_no, month, None, _parse_uint(args[1]), None
+        if len(args) == 3:
+            return room_no, month, _parse_uint(args[1]), _parse_uint(args[2]), None
+        if len(args) == 4:
+            if MONTH_RE.fullmatch(args[1]):
+                return room_no, args[1], _parse_uint(args[2]), _parse_uint(args[3]), None
+            return room_no, month, _parse_uint(args[1]), _parse_uint(args[2]), _parse_uint(args[3])
+        if not MONTH_RE.fullmatch(args[1]):
+            raise ValueError(BILL_USAGE)
+        return (room_no, args[1], _parse_uint(args[2]), _parse_uint(args[3]),
+                _parse_uint(args[4]))
+    except ValueError as err:
+        raise ValueError(BILL_USAGE) from err
+
+
 def main_menu() -> InlineKeyboardMarkup:
-    ym = date.today().strftime("%Y-%m")
+    ym = current_month()
     return kb([Btn("🏠 កត់ត្រាបន្ទប់", callback_data="room:menu")],
               [Btn("🧾 គិតលុយតាមខែ", callback_data=f"bill:month:{ym}")],
               [Btn("✅ បញ្ជាក់ការបង់ប្រាក់", callback_data=f"pay:month:{ym}")])
@@ -121,8 +182,25 @@ async def send_receipt(update: Update, inv: dict, markup: InlineKeyboardMarkup) 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
-    await show(update, "🏢 *ផ្ទះជួលម៉ាក់លីហេង*\nសូមជ្រើសរើសមុខងារ៖", main_menu())
+    ym = current_month()
+    welcome = (
+        "🏢 *ផ្ទះជួលម៉ាក់លីហេង*\n"
+        "សូមជ្រើសរើសពាក្យបញ្ជា ឬចុចប៊ូតុងខាងក្រោម៖\n\n"
+        "• /bill — គិតលុយប្រចាំខែ (ឧ. `/bill A02 1965`)\n"
+        "• /paid — បញ្ជាក់បង់ប្រាក់ (ឧ. `/paid A02`)\n"
+        f"• /unpaid — មើលបន្ទប់មិនទាន់បង់ (ឧ. `/unpaid {ym}`)\n"
+        "• /rooms — គ្រប់គ្រងបន្ទប់ (បន្ថែម / កែប្រែ / ចូល-ចេញ)\n"
+        f"• /summary — សង្ខេបចំណូល (ឧ. `/summary {ym}`)\n"
+        "• /cancel — បោះបង់ការបញ្ចូលទិន្នន័យ"
+    )
+    await show(update, welcome, main_menu())
     return END
+
+
+async def cancel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.clear()
+    await update.effective_message.reply_text("បានបោះបង់ការបញ្ចូលទិន្នន័យ។")
+    return await start(update, context)
 
 
 async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -412,8 +490,15 @@ async def room_vacate_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 # ---------- 2. monthly billing ----------
 
-async def bill_rooms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    ym = update.callback_query.data.split(":")[2]
+def _bill_receipt_markup(inv: dict) -> InlineKeyboardMarkup:
+    return kb(
+        [Btn("✅ បញ្ជាក់ថាបានបង់ប្រាក់", callback_data=f"pay:confirm:{inv['id']}")],
+        [Btn("🧾 គិតបន្ទប់បន្ទាប់", callback_data=f"bill:month:{inv['billing_month']}")],
+        home_row(),
+    )
+
+
+async def _render_bill_rooms(update: Update, ym: str) -> None:
     rooms = db.list_rooms(active_only=True)
     invoices = {i["room_no"]: i for i in db.list_invoices_by_month(ym)}
     buttons = []
@@ -425,6 +510,35 @@ async def bill_rooms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = (f"🧾 *គិតលុយខែ {ym}*\n⚪ មិនទាន់គិត | 🟡 មិនទាន់បង់ | 🟢 បង់រួច"
             if rooms else "មិនទាន់មានបន្ទប់មានអ្នកជួលទេ។")
     await show(update, text, kb(month_row("bill", ym), *chunk(buttons, 3), home_row()))
+
+
+async def bill_rooms(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ym = update.callback_query.data.split(":")[2]
+    await _render_bill_rooms(update, ym)
+
+
+async def bill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    context.user_data.pop("bill", None)
+    args = list(context.args or [])
+    if not args:
+        await _render_bill_rooms(update, current_month())
+        return END
+    try:
+        room_no, ym, old_meter, new_meter, people = parse_bill_args(args)
+    except ValueError as err:
+        await update.effective_message.reply_text(str(err))
+        return END
+    try:
+        inv = db.create_or_update_invoice(
+            room_no, ym, new_meter,
+            prev_meter_override=old_meter,
+            occupants_override=people,
+        )
+    except ValueError as err:
+        await update.effective_message.reply_text(f"⚠️ {err}")
+        return END
+    await send_receipt(update, inv, _bill_receipt_markup(inv))
+    return END
 
 
 async def bill_ask_meter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -441,44 +555,178 @@ async def bill_ask_meter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await show(update, f"ℹ️ {reason}", kb(view, back))
         return END
     prev = existing["prev_meter"] if existing else room["last_elec_meter"]
-    context.user_data["bill"] = (room_no, ym)
+    context.user_data["bill"] = {
+        "room_no": room_no,
+        "month": ym,
+        "saved_prev": prev,
+        "saved_people": room["occupants"],
+        "old_meter": None,
+        "new_meter": None,
+    }
     await show(update,
-               f"🧾 *បន្ទប់ {md(room_no)}* — ខែ {ym}\n• កុងទ័រចាស់៖ {prev}\n\n"
-               "👉 សូមវាយ *លេខកុងទ័រភ្លើងថ្មី*៖", kb(back))
+               f"🧾 *បន្ទប់ {md(room_no)}* — ខែ {ym}\n"
+               f"• កុងទ័រចាស់ដែលបានរក្សាទុក៖ {prev}\n\n"
+               f"👉 វាយ *លេខកុងទ័រថ្មី* (ឧ. `{prev + 5}`)\n"
+               f"ឬវាយ *ចាស់ ថ្មី* (ឧ. `{prev} {prev + 5}`)៖",
+               kb(back))
     return BILL_METER
 
 
 async def bill_got_meter(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if "bill" not in context.user_data:
+    b = context.user_data.get("bill")
+    if not b:
+        return END
+    parts = update.message.text.strip().split()
+    try:
+        if len(parts) == 1:
+            old_override = None
+            new_meter = _parse_uint(parts[0])
+            effective_old = b["saved_prev"]
+        elif len(parts) == 2:
+            old_override = _parse_uint(parts[0])
+            new_meter = _parse_uint(parts[1])
+            effective_old = old_override
+        else:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "⚠️ សូមវាយលេខគត់ ១ លេខ (កុងទ័រថ្មី) ឬ ២ លេខ (ចាស់ ថ្មី)៖")
+        return BILL_METER
+    if new_meter < effective_old:
+        await update.message.reply_text(
+            f"⚠️ លេខកុងទ័រថ្មី ({new_meter}) មិនអាចតូចជាងលេខចាស់ ({effective_old}) បានទេ។")
+        return BILL_METER
+    b["old_meter"] = old_override
+    b["new_meter"] = new_meter
+    saved_people = b["saved_people"]
+    await update.message.reply_text(
+        f"⚡ កុងទ័រ៖ {effective_old} → {new_meter} ({new_meter - effective_old} kWh)\n\n"
+        f"💧 សូមវាយ *ចំនួនអ្នកស្នាក់នៅ* (សម្រាប់គិតថ្លៃទឹក)\n"
+        f"ឬចុចប៊ូតុងខាងក្រោមដើម្បីប្រើចំនួនចាស់៖",
+        parse_mode="Markdown",
+        reply_markup=kb(
+            [Btn(f"✅ ប្រើចំនួនចាស់ ({saved_people} នាក់)", callback_data="bill:keep_people")],
+            [Btn("⬅️ បោះបង់", callback_data=f"bill:month:{b['month']}")],
+        ))
+    return BILL_PEOPLE
+
+
+async def _finalize_bill(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, occupants_override: int | None
+) -> int:
+    b = context.user_data.get("bill")
+    if not b:
         return END
     try:
-        meter = parse_count(update.message.text.strip())
-    except ValueError:
-        await update.message.reply_text("⚠️ សូមវាយជាចំនួនគត់៖")
-        return BILL_METER
-    try:
-        inv = db.create_or_update_invoice(*context.user_data["bill"], meter)
+        inv = db.create_or_update_invoice(
+            b["room_no"], b["month"], b["new_meter"],
+            prev_meter_override=b["old_meter"],
+            occupants_override=occupants_override,
+        )
     except ValueError as err:
-        await update.message.reply_text(f"⚠️ {err}")
+        await update.effective_message.reply_text(f"⚠️ {err}")
         return BILL_METER
-    context.user_data.pop("bill")
-    await send_receipt(update, inv, kb(
-        [Btn("✅ បញ្ជាក់ថាបានបង់ប្រាក់", callback_data=f"pay:confirm:{inv['id']}")],
-        [Btn("🧾 បន្ទប់បន្ទាប់", callback_data=f"bill:month:{inv['billing_month']}")],
-        home_row()))
+    context.user_data.pop("bill", None)
+    await send_receipt(update, inv, _bill_receipt_markup(inv))
     return END
 
 
-# ---------- 3. payments ----------
+async def bill_got_people(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    try:
+        people = _parse_uint(update.message.text.strip())
+    except ValueError:
+        await update.message.reply_text("⚠️ សូមវាយចំនួនអ្នកស្នាក់នៅជាចំនួនគត់៖")
+        return BILL_PEOPLE
+    return await _finalize_bill(update, context, people)
 
-async def pay_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    ym = update.callback_query.data.split(":")[2]
+
+async def bill_keep_people(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    return await _finalize_bill(update, context, None)
+
+
+# ---------- 3. payments & summary ----------
+
+async def _render_pay_list(update: Update, ym: str) -> None:
     unpaid = db.list_unpaid_invoices(ym)
-    rows = [[Btn(f"🔴 {i['room_no']} — ${i['total_usd']:.2f} + {i['total_khr']:,} ៛",
-                 callback_data=f"pay:detail:{i['id']}")] for i in unpaid]
+    rows = [
+        [Btn(f"🔴 {i['room_no']} — ${i['total_usd']:.2f} + {i['total_khr']:,} ៛",
+             callback_data=f"pay:detail:{i['id']}"),
+         Btn("✅ បង់រួច", callback_data=f"pay:confirm:{i['id']}")]
+        for i in unpaid
+    ]
     text = (f"✅ *ខែ {ym}* — មិនទាន់បង់ {len(unpaid)} បន្ទប់"
             if unpaid else f"ខែ {ym} គ្មានវិក្កយបត្រមិនទាន់បង់ទេ។")
     await show(update, text, kb(month_row("pay", ym), *rows, home_row()))
+
+
+async def pay_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ym = update.callback_query.data.split(":")[2]
+    await _render_pay_list(update, ym)
+
+
+async def unpaid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if len(args) > 1 or (len(args) == 1 and not MONTH_RE.fullmatch(args[0])):
+        await update.effective_message.reply_text(
+            f"⚠️ សូមប្រើ៖ /unpaid ឬ /unpaid {current_month()}")
+        return
+    ym = args[0] if args else current_month()
+    await _render_pay_list(update, ym)
+
+
+async def paid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if not args:
+        await _render_pay_list(update, current_month())
+        return
+    if len(args) > 2:
+        await update.effective_message.reply_text(
+            f"⚠️ សូមប្រើ៖ /paid A02 ឬ /paid A02 {current_month()}")
+        return
+    room_no = args[0].strip().upper()
+    if not ROOM_RE.fullmatch(room_no):
+        await update.effective_message.reply_text("⚠️ លេខបន្ទប់មិនត្រឹមត្រូវទេ។")
+        return
+    ym = args[1] if len(args) == 2 else current_month()
+    if not MONTH_RE.fullmatch(ym):
+        await update.effective_message.reply_text(
+            f"⚠️ ទម្រង់ខែមិនត្រឹមត្រូវទេ។ ឧ. /paid {room_no} {current_month()}")
+        return
+    existing = db.get_invoice_by_room_month(room_no, ym)
+    if not existing:
+        await update.effective_message.reply_text(
+            f"⚠️ រកមិនឃើញវិក្កយបត្របន្ទប់ {room_no} ខែ {ym} ទេ។")
+        return
+    inv = db.mark_invoice_paid(existing["id"])
+    await send_receipt(update, inv, kb(
+        [Btn("✅ បញ្ជីមិនទាន់បង់", callback_data=f"pay:month:{inv['billing_month']}")],
+        home_row()))
+
+
+async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    args = list(context.args or [])
+    if len(args) > 1 or (len(args) == 1 and not MONTH_RE.fullmatch(args[0])):
+        await update.effective_message.reply_text(
+            f"⚠️ សូមប្រើ៖ /summary ឬ /summary {current_month()}")
+        return
+    ym = args[0] if args else current_month()
+    s = db.summarize_month(ym)
+    text = (
+        f"📊 *សង្ខេបចំណូលខែ {ym}*\n"
+        f"• វិក្កយបត្របានចេញ៖ {s['billed_count']} បន្ទប់\n"
+        f"• បានបង់រួច៖ {s['paid_count']} បន្ទប់\n"
+        f"• មិនទាន់បង់៖ {s['unpaid_count']} បន្ទប់\n\n"
+        f"💰 *បានប្រមូលរួច*\n"
+        f"• ដុល្លារ៖ ${s['collected_usd']:.2f}\n"
+        f"• រៀល៖ {s['collected_khr']:,} ៛\n\n"
+        f"🔴 *នៅជំពាក់*\n"
+        f"• ដុល្លារ៖ ${s['remaining_usd']:.2f}\n"
+        f"• រៀល៖ {s['remaining_khr']:,} ៛"
+    )
+    await show(update, text,
+               kb([Btn("🔴 មិនទាន់បង់", callback_data=f"pay:month:{ym}"),
+                   Btn("🧾 គិតលុយ", callback_data=f"bill:month:{ym}")],
+                  home_row()))
 
 
 async def pay_detail(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -530,12 +778,27 @@ def leaving(handler):
 
 def register(app: Application) -> None:
     text = filters.TEXT & ~filters.COMMAND
-    states = {ROOM_NO: [MessageHandler(text, guarded(room_got_no))],
-              BILL_METER: [MessageHandler(text, guarded(bill_got_meter))],
-              RATE_WATER: [MessageHandler(text, guarded(room_got_water_rate))],
-              RATE_ELEC: [MessageHandler(text, guarded(room_got_elec_rate))]}
+    slash_commands = [
+        ("start", start),
+        ("bill", bill_cmd),
+        ("paid", paid_cmd),
+        ("unpaid", unpaid_cmd),
+        ("rooms", room_menu),
+        ("summary", summary_cmd),
+        ("cancel", cancel_cmd),
+    ]
+    states = {
+        ROOM_NO: [MessageHandler(text, guarded(room_got_no))],
+        BILL_METER: [MessageHandler(text, guarded(bill_got_meter))],
+        BILL_PEOPLE: [
+            CallbackQueryHandler(guarded(bill_keep_people), pattern=r"^bill:keep_people$"),
+            MessageHandler(text, guarded(bill_got_people)),
+        ],
+        RATE_WATER: [MessageHandler(text, guarded(room_got_water_rate))],
+        RATE_ELEC: [MessageHandler(text, guarded(room_got_elec_rate))],
+    }
     states |= {s: [MessageHandler(text, field_handler(s))] for s in FIELDS}
-    # The conversation goes first so /start and navigation buttons can end it.
+    # The conversation goes first so commands and navigation buttons can end it.
     app.add_handler(ConversationHandler(
         entry_points=[
             CallbackQueryHandler(guarded(room_add_or_edit), pattern=r"^room:(add|edit:.+|movein:.+)$"),
@@ -543,11 +806,12 @@ def register(app: Application) -> None:
             CallbackQueryHandler(guarded(bill_ask_meter), pattern=r"^bill:room:\d{4}-\d{2}:.+$"),
         ],
         states=states,
-        fallbacks=[CommandHandler("start", guarded(start))]
+        fallbacks=[CommandHandler(name, leaving(h)) for name, h in slash_commands]
         + [CallbackQueryHandler(leaving(h), pattern=p) for h, p in NAV],
         allow_reentry=True,
     ))
-    app.add_handler(CommandHandler("start", guarded(start)))
+    for name, handler in slash_commands:
+        app.add_handler(CommandHandler(name, guarded(handler)))
     app.add_handler(CommandHandler("myid", myid))
     for handler, pattern in NAV:
         app.add_handler(CallbackQueryHandler(guarded(handler), pattern=pattern))
@@ -556,6 +820,7 @@ def register(app: Application) -> None:
 
 async def post_init(app: Application) -> None:
     db.init_db()
+    await app.bot.set_my_commands(COMMANDS)
 
 
 async def post_shutdown(app: Application) -> None:
