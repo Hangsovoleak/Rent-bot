@@ -1,5 +1,6 @@
 """SQLite storage: rooms and monthly invoices."""
 import random
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     status TEXT NOT NULL DEFAULT 'OCCUPIED',
     vacated_at TEXT,
     tenant_seq INTEGER NOT NULL DEFAULT 1,
+    sheet_room_id TEXT,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tenant_history (
@@ -95,6 +97,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE rooms ADD COLUMN vacated_at TEXT")
     if "tenant_seq" not in room_cols:
         conn.execute("ALTER TABLE rooms ADD COLUMN tenant_seq INTEGER NOT NULL DEFAULT 1")
+    if "sheet_room_id" not in room_cols:
+        conn.execute("ALTER TABLE rooms ADD COLUMN sheet_room_id TEXT")
     inv_cols = {row["name"] for row in conn.execute("PRAGMA table_info(invoices)")}
     if "tenant_seq" not in inv_cols:
         conn.execute("ALTER TABLE invoices ADD COLUMN tenant_seq INTEGER NOT NULL DEFAULT 1")
@@ -106,24 +110,121 @@ def init_db() -> None:
         _migrate(conn)
 
 
+def _next_sheet_room_id(conn: sqlite3.Connection) -> str:
+    nums = []
+    for row in conn.execute("SELECT sheet_room_id FROM rooms WHERE sheet_room_id IS NOT NULL"):
+        if m := re.fullmatch(r"RM-(\d+)", str(row["sheet_room_id"]).strip().upper()):
+            nums.append(int(m.group(1)))
+    return f"RM-{max(nums, default=0) + 1:02d}"
+
+
+def assign_sheet_room_id(room_no: str, sheet_room_id: str) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE rooms SET sheet_room_id=?, updated_at=? WHERE room_no=?",
+                     (sheet_room_id, _now(), room_no.strip().upper()))
+
+
 def upsert_room(room_no: str, tenant_name: str, tenant_phone: str, rent_usd: float,
                 occupants: int, last_elec_meter: int, water_rate_khr: int = 5000,
-                elec_rate_khr: int = 1500) -> dict[str, Any]:
+                elec_rate_khr: int = 1500, sheet_room_id: str | None = None) -> dict[str, Any]:
     key = room_no.strip().upper()
     with connect() as conn:
+        existing = conn.execute("SELECT sheet_room_id FROM rooms WHERE room_no=?", (key,)).fetchone()
+        resolved_sheet_id = sheet_room_id or (existing["sheet_room_id"] if existing else None)
+        if not resolved_sheet_id:
+            resolved_sheet_id = _next_sheet_room_id(conn)
         conn.execute(
             """INSERT INTO rooms (room_no, tenant_name, tenant_phone, rent_usd, occupants,
-                   water_rate_khr, elec_rate_khr, last_elec_meter, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)
+                   water_rate_khr, elec_rate_khr, last_elec_meter, sheet_room_id, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(room_no) DO UPDATE SET
                    tenant_name=excluded.tenant_name, tenant_phone=excluded.tenant_phone,
                    rent_usd=excluded.rent_usd, occupants=excluded.occupants,
                    water_rate_khr=excluded.water_rate_khr, elec_rate_khr=excluded.elec_rate_khr,
-                   last_elec_meter=excluded.last_elec_meter, updated_at=excluded.updated_at""",
+                   last_elec_meter=excluded.last_elec_meter,
+                   sheet_room_id=COALESCE(excluded.sheet_room_id, rooms.sheet_room_id),
+                   updated_at=excluded.updated_at""",
             (key, tenant_name, tenant_phone, round(rent_usd, 2), occupants,
-             water_rate_khr, elec_rate_khr, last_elec_meter, _now()),
+             water_rate_khr, elec_rate_khr, last_elec_meter, resolved_sheet_id, _now()),
         )
     return get_room(key)
+
+
+def upsert_room_from_sheet(
+    room_no: str,
+    sheet_room_id: str | None,
+    tenant_name: str,
+    tenant_phone: str,
+    rent_usd: float,
+    occupants: int,
+    water_rate_khr: int,
+    elec_rate_khr: int,
+    status: str,
+) -> dict[str, Any]:
+    """Idempotent room import that preserves tenant_seq and existing last_elec_meter."""
+    key = room_no.strip().upper()
+    now = _now()
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT last_elec_meter, vacated_at, sheet_room_id FROM rooms WHERE room_no=?", (key,)
+        ).fetchone()
+        resolved_id = sheet_room_id or (existing["sheet_room_id"] if existing else None)
+        if not resolved_id:
+            resolved_id = _next_sheet_room_id(conn)
+        if status == "VACANT":
+            vacated_at = existing["vacated_at"] if (existing and existing["vacated_at"]) else now
+        else:
+            vacated_at = None
+        last_meter = existing["last_elec_meter"] if existing else 0
+        conn.execute(
+            """INSERT INTO rooms (room_no, tenant_name, tenant_phone, rent_usd, occupants,
+                   water_rate_khr, elec_rate_khr, last_elec_meter, status, vacated_at,
+                   sheet_room_id, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(room_no) DO UPDATE SET
+                   tenant_name=excluded.tenant_name,
+                   tenant_phone=excluded.tenant_phone,
+                   rent_usd=excluded.rent_usd,
+                   occupants=excluded.occupants,
+                   water_rate_khr=excluded.water_rate_khr,
+                   elec_rate_khr=excluded.elec_rate_khr,
+                   status=excluded.status,
+                   vacated_at=excluded.vacated_at,
+                   sheet_room_id=COALESCE(excluded.sheet_room_id, rooms.sheet_room_id),
+                   updated_at=excluded.updated_at""",
+            (key, tenant_name, tenant_phone, round(rent_usd, 2), occupants,
+             water_rate_khr, elec_rate_khr, last_meter, status, vacated_at, resolved_id, now),
+        )
+    return get_room(key)
+
+
+def set_room_last_meter(room_no: str, meter: int) -> None:
+    with connect() as conn:
+        conn.execute("UPDATE rooms SET last_elec_meter=?, updated_at=? WHERE room_no=?",
+                     (meter, _now(), room_no.strip().upper()))
+
+
+def upsert_invoice_from_sheet(data: dict[str, Any]) -> dict[str, Any]:
+    """Idempotent invoice import keyed by receipt_no or (room_no, billing_month)."""
+    key_room = data["room_no"].strip().upper()
+    payload = {**data, "room_no": key_room}
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT id, tenant_seq FROM invoices WHERE receipt_no=? OR (room_no=? AND billing_month=?)",
+            (payload["receipt_no"], key_room, payload["billing_month"]),
+        ).fetchone()
+        if existing:
+            sets = ", ".join(f"{k}=?" for k in payload)
+            conn.execute(f"UPDATE invoices SET {sets} WHERE id=?", (*payload.values(), existing["id"]))
+            invoice_id = existing["id"]
+        else:
+            room_row = conn.execute("SELECT tenant_seq FROM rooms WHERE room_no=?", (key_room,)).fetchone()
+            payload["tenant_seq"] = room_row["tenant_seq"] if room_row else 1
+            marks = ",".join("?" * len(payload))
+            invoice_id = conn.execute(
+                f"INSERT INTO invoices ({','.join(payload)}) VALUES ({marks})", tuple(payload.values())
+            ).lastrowid
+    return get_invoice_by_id(invoice_id)
 
 
 def get_room(room_no: str) -> dict[str, Any] | None:

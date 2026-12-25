@@ -22,6 +22,8 @@ CHAT = {"id": 1, "type": "private"}
 @pytest.fixture(autouse=True)
 def temp_db(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    monkeypatch.delenv("SHEET_BRIDGE_URL", raising=False)
+    monkeypatch.delenv("SHEET_SYNC_SECRET", raising=False)
     db.init_db()
 
 
@@ -550,4 +552,6 @@ def test_summary_command_totals_and_cancel_and_command_menu(monkeypatch):
         bot = DummyBot()
 
     asyncio.run(bot.post_init(DummyApp()))
-    assert recorded["cmds"] == ["start", "bill", "paid", "unpaid", "rooms", "summary", "cancel"]
+    assert recorded["cmds"] == [
+        "start", "bill", "paid", "unpaid", "rooms", "summary", "sync", "cancel"
+    ]

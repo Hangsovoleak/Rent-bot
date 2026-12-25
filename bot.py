@@ -1,4 +1,5 @@
 """Telegram bot: room records, monthly billing, payment confirmation."""
+import asyncio
 import io
 import logging
 import math
@@ -15,6 +16,7 @@ from telegram.helpers import escape_markdown
 from telegram.warnings import PTBUserWarning
 
 import db
+import sheets_sync
 from receipt import ReceiptRenderer
 
 load_dotenv()
@@ -40,6 +42,7 @@ COMMANDS = [
     BotCommand("unpaid", "មើលបន្ទប់មិនទាន់បង់ប្រាក់"),
     BotCommand("rooms", "គ្រប់គ្រងបន្ទប់ (បន្ថែម / កែប្រែ / ចូល-ចេញ)"),
     BotCommand("summary", "សង្ខេបចំណូលប្រចាំខែ"),
+    BotCommand("sync", "ទាញទិន្នន័យពី Google Sheet"),
     BotCommand("cancel", "បោះបង់ការបញ្ចូលទិន្នន័យ"),
 ]
 
@@ -191,6 +194,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         f"• /unpaid — មើលបន្ទប់មិនទាន់បង់ (ឧ. `/unpaid {ym}`)\n"
         "• /rooms — គ្រប់គ្រងបន្ទប់ (បន្ថែម / កែប្រែ / ចូល-ចេញ)\n"
         f"• /summary — សង្ខេបចំណូល (ឧ. `/summary {ym}`)\n"
+        "• /sync — ទាញទិន្នន័យពី Google Sheet\n"
         "• /cancel — បោះបង់ការបញ្ចូលទិន្នន័យ"
     )
     await show(update, welcome, main_menu())
@@ -369,15 +373,17 @@ def field_handler(state: int):
             if not saved:
                 await update.message.reply_text("រកមិនឃើញបន្ទប់នេះទេ។", reply_markup=main_menu())
                 return END
+            await asyncio.to_thread(sheets_sync.sync_room, saved)
             await update.message.reply_text(
                 f"✅ បានដាក់អ្នកជួលថ្មីចូលបន្ទប់ {saved['room_no']}",
                 reply_markup=kb([Btn("🚪 មើលបន្ទប់", callback_data=f"room:view:{saved['room_no']}")],
                                 home_row()))
             return END
-        for extra in ("updated_at", "status", "vacated_at", "tenant_seq"):
+        for extra in ("updated_at", "status", "vacated_at", "tenant_seq", "sheet_room_id"):
             draft.pop(extra, None)
         saved = db.upsert_room(**draft)
         context.user_data.pop("draft", None)
+        await asyncio.to_thread(sheets_sync.sync_room, saved)
         await update.message.reply_text(f"✅ បានរក្សាទុកបន្ទប់ {saved['room_no']}",
                                         reply_markup=main_menu())
         return END
@@ -436,6 +442,7 @@ async def room_got_elec_rate(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not saved:
         await update.message.reply_text("រកមិនឃើញបន្ទប់នេះទេ។", reply_markup=main_menu())
         return END
+    await asyncio.to_thread(sheets_sync.sync_room, saved)
     await update.message.reply_text(
         f"✅ បានកែតម្លៃទឹក/ភ្លើងបន្ទប់ {saved['room_no']}\n"
         f"• ទឹក៖ {saved['water_rate_khr']:,} ៛/នាក់\n"
@@ -482,6 +489,7 @@ async def room_vacate_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not room:
         await show(update, "រកមិនឃើញបន្ទប់នេះទេ។", main_menu())
         return
+    await asyncio.to_thread(sheets_sync.sync_room, room)
     await show(update,
                f"✅ បានសម្គាល់បន្ទប់ *{md(room['room_no'])}* ថាទំនេរ (រក្សាទុកប្រវត្តិរួចរាល់)។",
                kb([Btn("➕ ដាក់អ្នកជួលថ្មី", callback_data=f"room:movein:{room['room_no']}")],
@@ -537,6 +545,7 @@ async def bill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     except ValueError as err:
         await update.effective_message.reply_text(f"⚠️ {err}")
         return END
+    await asyncio.to_thread(sheets_sync.sync_invoice, inv)
     await send_receipt(update, inv, _bill_receipt_markup(inv))
     return END
 
@@ -627,6 +636,7 @@ async def _finalize_bill(
         await update.effective_message.reply_text(f"⚠️ {err}")
         return BILL_METER
     context.user_data.pop("bill", None)
+    await asyncio.to_thread(sheets_sync.sync_invoice, inv)
     await send_receipt(update, inv, _bill_receipt_markup(inv))
     return END
 
@@ -698,9 +708,26 @@ async def paid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             f"⚠️ រកមិនឃើញវិក្កយបត្របន្ទប់ {room_no} ខែ {ym} ទេ។")
         return
     inv = db.mark_invoice_paid(existing["id"])
+    await asyncio.to_thread(sheets_sync.sync_payment, inv)
     await send_receipt(update, inv, kb(
         [Btn("✅ បញ្ជីមិនទាន់បង់", callback_data=f"pay:month:{inv['billing_month']}")],
         home_row()))
+
+
+async def sync_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        result = await asyncio.to_thread(sheets_sync.import_from_sheet)
+    except Exception as err:
+        log.warning("Manual /sync failed", exc_info=True)
+        await update.effective_message.reply_text(
+            f"⚠️ មិនអាចទាញទិន្នន័យពី Google Sheet បានទេ៖ {err}")
+        return
+    await update.effective_message.reply_text(
+        f"✅ បានទាញទិន្នន័យពី Google Sheet រួចរាល់\n"
+        f"• បន្ទប់៖ {result['rooms_imported']}\n"
+        f"• វិក្កយបត្រ៖ {result['invoices_imported']}\n"
+        f"• មិនទាន់បង់៖ {result['unpaid_count']}",
+        reply_markup=main_menu())
 
 
 async def summary_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -746,6 +773,8 @@ async def pay_confirm_or_resend(update: Update, context: ContextTypes.DEFAULT_TY
     _, action, raw_id = update.callback_query.data.split(":")
     get = db.mark_invoice_paid if action == "confirm" else db.get_invoice_by_id
     if inv := get(int(raw_id)):
+        if action == "confirm":
+            await asyncio.to_thread(sheets_sync.sync_payment, inv)
         await send_receipt(update, inv, kb(
             [Btn("✅ បញ្ជីមិនទាន់បង់", callback_data=f"pay:month:{inv['billing_month']}")],
             home_row()))
@@ -785,6 +814,7 @@ def register(app: Application) -> None:
         ("unpaid", unpaid_cmd),
         ("rooms", room_menu),
         ("summary", summary_cmd),
+        ("sync", sync_cmd),
         ("cancel", cancel_cmd),
     ]
     states = {
