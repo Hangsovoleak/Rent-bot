@@ -296,7 +296,7 @@ def field_handler(state: int):
                 reply_markup=kb([Btn("🚪 មើលបន្ទប់", callback_data=f"room:view:{saved['room_no']}")],
                                 home_row()))
             return END
-        for extra in ("updated_at", "status", "vacated_at"):
+        for extra in ("updated_at", "status", "vacated_at", "tenant_seq"):
             draft.pop(extra, None)
         saved = db.upsert_room(**draft)
         context.user_data.pop("draft", None)
@@ -375,15 +375,27 @@ async def room_vacate_ask(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if room["status"] == "VACANT":
         await room_view(update, context)
         return
+    ym = date.today().strftime("%Y-%m")
+    needs_final_bill = (db.get_invoice_by_room_month(room["room_no"], ym) is None
+                        and db.billing_block_reason(room["room_no"], ym) is None)
     unpaid = db.count_unpaid_invoices_for_room(room["room_no"])
-    warn = (f"\n\n⚠️ មានវិក្កយបត្រមិនទាន់បង់ {unpaid} ខែ (នៅតែរក្សាទុកក្នុងបញ្ជីបង់ប្រាក់)។"
-            if unpaid else "")
+    warnings_text = ""
+    if needs_final_bill:
+        warnings_text += f"\n\n⚠️ ខែ {ym} មិនទាន់បានគិតលុយទេ។ តើចង់ចេញវិក្កយបត្រចុងក្រោយសិនឬទេ?"
+    if unpaid:
+        warnings_text += (f"\n\n⚠️ មានវិក្កយបត្រមិនទាន់បង់ {unpaid} ខែ "
+                          "(នៅតែរក្សាទុកក្នុងបញ្ជីបង់ប្រាក់)។")
+    bill_first = ([Btn(f"🧾 ចេញវិក្កយបត្រខែ {ym} សិន",
+                       callback_data=f"bill:room:{ym}:{room['room_no']}")]
+                  if needs_final_bill else [])
     await show(update,
                f"🚪 *បញ្ជាក់ការចាកចេញ — បន្ទប់ {md(room['room_no'])}*\n"
                f"• អ្នកជួល៖ {md(room['tenant_name'])}\n"
                f"• កុងទ័រចុងក្រោយ៖ {room['last_elec_meter']}\n\n"
-               f"ប្រវត្តិវិក្កយបត្រ និងអ្នកជួលនឹងត្រូវរក្សាទុក ហើយបន្ទប់នេះនឹងមិនបង្ហាញក្នុងការគិតលុយប្រចាំខែទេ។{warn}",
-               kb([Btn("✅ បញ្ជាក់ការចាកចេញ", callback_data=f"room:vacate_ok:{room['room_no']}")],
+               f"ប្រវត្តិវិក្កយបត្រ និងអ្នកជួលនឹងត្រូវរក្សាទុក ហើយបន្ទប់នេះនឹងមិនបង្ហាញក្នុងការគិតលុយប្រចាំខែទេ។"
+               f"{warnings_text}",
+               kb(bill_first,
+                  [Btn("✅ បញ្ជាក់ការចាកចេញ", callback_data=f"room:vacate_ok:{room['room_no']}")],
                   [Btn("⬅️ បោះបង់", callback_data=f"room:view:{room['room_no']}")]))
 
 

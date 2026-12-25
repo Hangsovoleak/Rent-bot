@@ -1,5 +1,6 @@
 """Offline tests: billing rules, plus bot flows against a fake Telegram server."""
 import asyncio
+from datetime import date
 import json
 import sqlite3
 import sys
@@ -269,3 +270,126 @@ def test_stranger_cannot_edit_rates_or_vacate_or_move_in(monkeypatch):
     assert r["status"] == "OCCUPIED"
     assert r["tenant_name"] == "Dara_1"
     assert (r["water_rate_khr"], r["elec_rate_khr"]) == (5000, 1500)
+
+
+def test_new_tenant_cannot_overwrite_old_unpaid_invoice_same_month_same_day(monkeypatch):
+    # All steps happen on the same day / within the same second.
+    ym = date.today().strftime("%Y-%m")
+    next_ym = bot.shift_month(ym, 1)
+    db.upsert_room("A01", "Dara", "012", 30, 2, 100, 5000, 1500)
+    old_inv = db.create_or_update_invoice("A01", ym, 150)
+    assert old_inv["status"] == "UNPAID"
+
+    # Tenant moves out, new tenant moves in with lower starting meter (10).
+    db.vacate_room("A01")
+    run([tap("room:movein:A01"), message("Vanna"), message("099"),
+         message("40"), message("1"), message("10")], monkeypatch)
+
+    # Trying to bill the same month must be blocked and leave the old invoice untouched.
+    reason = db.billing_block_reason("A01", ym)
+    assert reason is not None
+    assert "អ្នកជួលមុន" in reason
+    assert "10" in reason
+
+    with pytest.raises(ValueError) as exc:
+        db.create_or_update_invoice("A01", ym, 160)
+    assert "អ្នកជួលមុន" in str(exc.value)
+
+    calls = run_with_params([tap(f"bill:room:{ym}:A01"), message("160")], monkeypatch)
+    block_text = " ".join(p.get("text", "") for _, p in calls)
+    assert "អ្នកជួលមុន" in block_text
+
+    # Old tenant's unpaid invoice is completely unchanged.
+    still = db.get_invoice_by_id(old_inv["id"])
+    assert still == old_inv
+
+    # Room edit keeps the new tenant locked out of the old tenant's month.
+    run([tap("room:edit:A01")] + [message("-")] * 5, monkeypatch)
+    assert db.billing_block_reason("A01", ym) is not None
+
+    # Next month bills the new tenant from their starting meter (10), not old (150).
+    nxt = db.create_or_update_invoice("A01", next_ym, 25)
+    assert (nxt["tenant_name"], nxt["prev_meter"], nxt["curr_meter"], nxt["elec_kwh"]) == (
+        "Vanna", 10, 25, 15
+    )
+    assert (nxt["water_total_khr"], nxt["elec_total_khr"]) == (5000, 22500)
+
+
+def test_vacate_warns_and_offers_final_bill_when_current_month_unbilled(monkeypatch):
+    ym = date.today().strftime("%Y-%m")
+    add_room()
+
+    calls = run_with_params([tap("room:vacate:A01")], monkeypatch)
+    last_params = calls[-1][1]
+    assert f"ខែ {ym} មិនទាន់បានគិតលុយទេ" in last_params["text"]
+    assert f"bill:room:{ym}:A01" in json.dumps(last_params["reply_markup"])
+
+    # Once the current month IS billed, the unbilled warning & final-bill button disappear.
+    db.create_or_update_invoice("A01", ym, 120)
+    calls_after = run_with_params([tap("room:vacate:A01")], monkeypatch)
+    after_params = calls_after[-1][1]
+    assert f"ខែ {ym} មិនទាន់បានគិតលុយទេ" not in after_params["text"]
+    assert f"bill:room:{ym}:A01" not in json.dumps(after_params["reply_markup"])
+
+
+def test_migration_adds_tenant_seq_to_legacy_tables(tmp_path, monkeypatch):
+    legacy = tmp_path / "legacy_seq.db"
+    conn = sqlite3.connect(legacy)
+    conn.executescript("""
+        CREATE TABLE rooms (
+            room_no TEXT PRIMARY KEY,
+            tenant_name TEXT NOT NULL DEFAULT '---',
+            tenant_phone TEXT NOT NULL DEFAULT '---',
+            rent_usd REAL NOT NULL DEFAULT 30.0,
+            occupants INTEGER NOT NULL DEFAULT 1,
+            water_rate_khr INTEGER NOT NULL DEFAULT 5000,
+            elec_rate_khr INTEGER NOT NULL DEFAULT 1500,
+            last_elec_meter INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'OCCUPIED',
+            vacated_at TEXT,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE invoices (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            receipt_no TEXT UNIQUE NOT NULL,
+            room_no TEXT NOT NULL,
+            billing_month TEXT NOT NULL,
+            issue_date TEXT NOT NULL,
+            tenant_name TEXT NOT NULL,
+            tenant_phone TEXT NOT NULL,
+            rent_usd REAL NOT NULL,
+            occupants INTEGER NOT NULL,
+            water_rate_khr INTEGER NOT NULL,
+            water_total_khr INTEGER NOT NULL,
+            prev_meter INTEGER NOT NULL,
+            curr_meter INTEGER NOT NULL,
+            elec_kwh INTEGER NOT NULL,
+            elec_rate_khr INTEGER NOT NULL,
+            elec_total_khr INTEGER NOT NULL,
+            total_usd REAL NOT NULL,
+            total_khr INTEGER NOT NULL,
+            paid_usd REAL NOT NULL DEFAULT 0.0,
+            paid_khr INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'UNPAID',
+            paid_at TEXT,
+            UNIQUE(room_no, billing_month)
+        );
+        INSERT INTO rooms VALUES ('A01','Dara','012',30.0,2,5000,1500,120,'OCCUPIED',NULL,'2026-12-01T00:00:00');
+        INSERT INTO invoices (
+            receipt_no, room_no, billing_month, issue_date, tenant_name, tenant_phone,
+            rent_usd, occupants, water_rate_khr, water_total_khr, prev_meter, curr_meter,
+            elec_kwh, elec_rate_khr, elec_total_khr, total_usd, total_khr, status
+        ) VALUES (
+            'REC-202612-A01-1111','A01','2026-12','2026-12-01','Dara','012',
+            30.0,2,5000,10000,100,120,20,1500,30000,30.0,40000,'UNPAID'
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setattr(db, "DB_PATH", legacy)
+    db.init_db()
+    db.vacate_room("A01")
+    db.move_in_tenant("A01", "Vanna", "099", 40.0, 1, 5)
+    assert db.billing_block_reason("A01", "2026-12") is not None
+    assert db.get_invoice_by_room_month("A01", "2026-12")["tenant_name"] == "Dara"

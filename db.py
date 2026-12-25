@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     last_elec_meter INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'OCCUPIED',
     vacated_at TEXT,
+    tenant_seq INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS tenant_history (
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS invoices (
     paid_khr INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'UNPAID',
     paid_at TEXT,
+    tenant_seq INTEGER NOT NULL DEFAULT 1,
     UNIQUE(room_no, billing_month)
 );
 """
@@ -85,18 +87,23 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _migrate_rooms(conn: sqlite3.Connection) -> None:
-    cols = {row["name"] for row in conn.execute("PRAGMA table_info(rooms)")}
-    if "status" not in cols:
+def _migrate(conn: sqlite3.Connection) -> None:
+    room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rooms)")}
+    if "status" not in room_cols:
         conn.execute("ALTER TABLE rooms ADD COLUMN status TEXT NOT NULL DEFAULT 'OCCUPIED'")
-    if "vacated_at" not in cols:
+    if "vacated_at" not in room_cols:
         conn.execute("ALTER TABLE rooms ADD COLUMN vacated_at TEXT")
+    if "tenant_seq" not in room_cols:
+        conn.execute("ALTER TABLE rooms ADD COLUMN tenant_seq INTEGER NOT NULL DEFAULT 1")
+    inv_cols = {row["name"] for row in conn.execute("PRAGMA table_info(invoices)")}
+    if "tenant_seq" not in inv_cols:
+        conn.execute("ALTER TABLE invoices ADD COLUMN tenant_seq INTEGER NOT NULL DEFAULT 1")
 
 
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
-        _migrate_rooms(conn)
+        _migrate(conn)
 
 
 def upsert_room(room_no: str, tenant_name: str, tenant_phone: str, rent_usd: float,
@@ -175,7 +182,8 @@ def move_in_tenant(room_no: str, tenant_name: str, tenant_phone: str, rent_usd: 
     with connect() as conn:
         cur = conn.execute(
             """UPDATE rooms SET tenant_name=?, tenant_phone=?, rent_usd=?, occupants=?,
-                   last_elec_meter=?, status='OCCUPIED', vacated_at=NULL, updated_at=?
+                   last_elec_meter=?, status='OCCUPIED', vacated_at=NULL,
+                   tenant_seq=tenant_seq+1, updated_at=?
                WHERE room_no=?""",
             (tenant_name, tenant_phone, round(rent_usd, 2), occupants, start_meter, _now(), key),
         )
@@ -224,6 +232,9 @@ def billing_block_reason(room_no: str, month: str) -> str | None:
     if room and room["status"] == "VACANT":
         return "បន្ទប់នេះទំនេរ មិនអាចគិតលុយបានទេ។"
     existing = get_invoice_by_room_month(room_no, month)
+    if existing and room and existing["tenant_seq"] != room["tenant_seq"]:
+        return (f"ខែ {month} មានវិក្កយបត្រអ្នកជួលមុនរួចហើយ មិនអាចកែ ឬគិតថ្មីជាន់គ្នាបានទេ។ "
+                f"សូមគិតចាប់ពីខែបន្ទាប់ដោយប្រើលេខកុងទ័រចាប់ផ្ដើម ({room['last_elec_meter']})។")
     if existing and existing["status"] == "PAID":
         return "វិក្កយបត្រខែនេះបានបង់រួចហើយ មិនអាចកែបានទេ។"
     if _one("SELECT 1 FROM invoices WHERE room_no=? AND billing_month>?",
@@ -266,6 +277,7 @@ def create_or_update_invoice(room_no: str, month: str, new_meter: int) -> dict[s
             data["receipt_no"] = (f"REC-{month.replace('-', '')}-{room['room_no']}-"
                                   f"{random.randint(1000, 9999)}")
             data["room_no"], data["billing_month"] = room["room_no"], month
+            data["tenant_seq"] = room["tenant_seq"]
             marks = ",".join("?" * len(data))
             invoice_id = conn.execute(
                 f"INSERT INTO invoices ({','.join(data)}) VALUES ({marks})", tuple(data.values())
