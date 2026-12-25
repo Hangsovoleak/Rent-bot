@@ -14,6 +14,7 @@ from telegram.request import BaseRequest
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import bot  # noqa: E402
 import db  # noqa: E402
+import receipt  # noqa: E402
 
 USER = {"id": 1, "is_bot": False, "first_name": "Owner"}
 CHAT = {"id": 1, "type": "private"}
@@ -555,3 +556,136 @@ def test_summary_command_totals_and_cancel_and_command_menu(monkeypatch):
     assert recorded["cmds"] == [
         "start", "bill", "paid", "unpaid", "rooms", "summary", "sync", "cancel"
     ]
+
+
+def test_receipt_html_sections_statuses_and_escaping():
+    db.upsert_room("A02", "Sok & <Dara>", "012 345 678", 30, 2, 1960, 5000, 1500)
+    inv = db.create_or_update_invoice("A02", "2026-12", 1965)
+
+    unpaid_html = receipt.build_receipt_html(inv)
+    for expected in (
+        "បង្កាន់ដៃបង់ប្រាក់",
+        "PAYMENT RECEIPT",
+        "បន្ទប់ / ROOM",
+        "ខែសម្រាប់បង់ / BILLING MONTH",
+        "A02",
+        "2026-12",
+        "Sok &amp; &lt;Dara&gt;",
+        "5,000 ៛ × 2 នាក់",
+        "1960 → 1965 = 5 kWh × 1,500 ៛",
+        "សរុបទឹកប្រាក់ (USD)",
+        "សរុបរៀល (ទឹក + ភ្លើង)",
+        "នៅសល់ត្រូវបង់",
+        "$30.00 + 17,500 ៛",
+        "🔴 មិនទាន់បង់ (UNPAID)",
+        inv["receipt_no"],
+    ):
+        assert expected in unpaid_html
+
+    pending_html = receipt.build_receipt_html({**inv, "status": "PENDING"})
+    assert "🟠 កំពុងរង់ចាំ (PENDING)" in pending_html
+
+    paid = db.mark_invoice_paid(inv["id"])
+    paid_html = receipt.build_receipt_html(paid)
+    assert "🟢 បានបង់ (PAID)" in paid_html
+    assert "ថ្ងៃបង់ប្រាក់" in paid_html
+    assert "$0.00 + 0 ៛" in paid_html
+
+
+def test_startup_sheet_sync_runs_and_tolerates_failure(monkeypatch):
+    monkeypatch.setenv("SHEET_BRIDGE_URL", "https://script.google.com/macros/s/FAKE/exec")
+    monkeypatch.setenv("SHEET_SYNC_SECRET", "sec")
+    calls = []
+
+    def ok_import():
+        calls.append("import")
+        return {"rooms_imported": 2, "invoices_imported": 3, "unpaid_count": 1}
+
+    class DummyBot:
+        async def set_my_commands(self, cmds):
+            calls.append([c.command for c in cmds])
+
+    class DummyApp:
+        bot = DummyBot()
+
+    monkeypatch.setattr(bot.sheets_sync, "import_from_sheet", ok_import)
+    asyncio.run(bot._startup(DummyApp()))
+    assert calls[0] == "import"
+    assert "sync" in calls[1]
+
+    # Timeout/error during startup sync must not crash startup.
+    calls.clear()
+
+    def failing_import():
+        raise TimeoutError("bridge timeout")
+
+    monkeypatch.setattr(bot.sheets_sync, "import_from_sheet", failing_import)
+    asyncio.run(bot._startup(DummyApp()))
+    assert len(calls) == 1 and "start" in calls[0]
+
+
+def test_webhook_app_health_secret_and_update_dispatch(monkeypatch):
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(bot, "ALLOWED_USERS", {1})
+    processed = []
+
+    class DummyBot:
+        def __init__(self):
+            self.webhook_args = None
+
+        async def set_my_commands(self, cmds):
+            pass
+
+        async def set_webhook(self, **kwargs):
+            self.webhook_args = kwargs
+
+    class DummyApp:
+        def __init__(self):
+            self.bot = DummyBot()
+            self.started = False
+            self.stopped = False
+
+        async def initialize(self):
+            pass
+
+        async def start(self):
+            self.started = True
+
+        async def stop(self):
+            self.stopped = True
+
+        async def shutdown(self):
+            pass
+
+        async def process_update(self, update):
+            processed.append(update.update_id)
+
+    dummy_app = DummyApp()
+    monkeypatch.setattr(Update, "de_json", staticmethod(lambda data, _bot: type("U", (), {"update_id": data["update_id"]})()))
+
+    asgi_app = bot.build_webhook_app(dummy_app, "https://rent-bot.onrender.com/", "my-secret")
+    with TestClient(asgi_app) as client:
+        assert dummy_app.started is True
+        assert dummy_app.bot.webhook_args == {
+            "url": "https://rent-bot.onrender.com/webhook",
+            "secret_token": "my-secret",
+            "allowed_updates": Update.ALL_TYPES,
+            "drop_pending_updates": False,
+        }
+        assert client.get("/").status_code == 200
+        assert client.get("/health").json() == {"ok": True, "mode": "webhook"}
+        assert client.post("/webhook", json={"update_id": 1}).status_code == 403
+        assert client.post(
+            "/webhook",
+            content=b"not-json",
+            headers={"X-Telegram-Bot-Api-Secret-Token": "my-secret", "content-type": "application/json"},
+        ).status_code == 400
+        resp = client.post(
+            "/webhook",
+            json={"update_id": 42},
+            headers={"X-Telegram-Bot-Api-Secret-Token": "my-secret"},
+        )
+        assert resp.status_code == 200
+        assert processed == [42]
+    assert dummy_app.stopped is True

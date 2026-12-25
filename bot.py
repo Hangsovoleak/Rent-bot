@@ -1,5 +1,7 @@
 """Telegram bot: room records, monthly billing, payment confirmation."""
 import asyncio
+from contextlib import asynccontextmanager
+import hmac
 import io
 import logging
 import math
@@ -848,27 +850,108 @@ def register(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(guarded(noop), pattern=r"^noop$"))
 
 
-async def post_init(app: Application) -> None:
+async def _startup(app: Application) -> None:
     db.init_db()
+    if sheets_sync.is_configured():
+        try:
+            result = await asyncio.to_thread(sheets_sync.import_from_sheet)
+            log.info(
+                "Startup sheet sync ok: rooms=%s invoices=%s unpaid=%s",
+                result["rooms_imported"], result["invoices_imported"], result["unpaid_count"],
+            )
+        except Exception:
+            log.warning("Startup sheet sync failed; continuing with local DB", exc_info=True)
     await app.bot.set_my_commands(COMMANDS)
+
+
+async def post_init(app: Application) -> None:
+    await _startup(app)
 
 
 async def post_shutdown(app: Application) -> None:
     await renderer.stop()
 
 
+def build_webhook_app(ptb_app: Application, webhook_base_url: str, webhook_secret: str = ""):
+    """Build Starlette ASGI app with Render health checks and Telegram webhook endpoint."""
+    from starlette.applications import Starlette
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    webhook_url = f"{webhook_base_url.rstrip('/')}/webhook"
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        await ptb_app.initialize()
+        await ptb_app.start()
+        try:
+            await _startup(ptb_app)
+            await ptb_app.bot.set_webhook(
+                url=webhook_url,
+                secret_token=webhook_secret or None,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+            )
+            log.info("Webhook configured at %s", webhook_url)
+            yield
+        finally:
+            await ptb_app.stop()
+            await ptb_app.shutdown()
+            await renderer.stop()
+
+    async def health(_request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "mode": "webhook"})
+
+    async def webhook(request: Request) -> JSONResponse:
+        if webhook_secret:
+            header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not hmac.compare_digest(header, webhook_secret):
+                return JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid json"}, status_code=400)
+        update = Update.de_json(payload, ptb_app.bot)
+        if update is not None:
+            await ptb_app.process_update(update)
+        return JSONResponse({"ok": True})
+
+    return Starlette(
+        routes=[
+            Route("/", health, methods=["GET"]),
+            Route("/health", health, methods=["GET"]),
+            Route("/webhook", webhook, methods=["POST"]),
+        ],
+        lifespan=lifespan,
+    )
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # its URLs contain the token
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # its URLs contain secrets
     token = os.getenv("TELEGRAM_BOT_TOKEN", "")
     if not token:
         raise SystemExit("Missing TELEGRAM_BOT_TOKEN in .env")
     if not ALLOWED_USERS:
         log.warning("ALLOWED_USERS is empty: only /myid will work.")
-    app = (Application.builder().token(token)
-           .post_init(post_init).post_shutdown(post_shutdown).build())
-    register(app)
-    app.run_polling()
+
+    webhook_base_url = (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip()
+    port = int(os.getenv("PORT", "10000"))
+    webhook_secret = (os.getenv("WEBHOOK_SECRET") or os.getenv("SHEET_SYNC_SECRET") or "").strip()
+
+    if webhook_base_url:
+        import uvicorn
+
+        ptb_app = Application.builder().token(token).updater(None).build()
+        register(ptb_app)
+        asgi_app = build_webhook_app(ptb_app, webhook_base_url, webhook_secret)
+        uvicorn.run(asgi_app, host="0.0.0.0", port=port, log_level="info")
+    else:
+        app = (Application.builder().token(token)
+               .post_init(post_init).post_shutdown(post_shutdown).build())
+        register(app)
+        app.run_polling()
 
 
 if __name__ == "__main__":
