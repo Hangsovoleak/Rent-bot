@@ -1,6 +1,10 @@
-"""Modern Khmer rental receipt PNG rendered with headless Chromium."""
+"""Traditional A4 Khmer rental receipt (PNG & PDF) rendered with headless Chromium."""
 import asyncio
+import base64
 import html
+import mimetypes
+import os
+from pathlib import Path
 from typing import Any
 
 from playwright.async_api import Browser, Playwright, async_playwright
@@ -8,345 +12,401 @@ from playwright.async_api import Browser, Playwright, async_playwright
 SHOP_NAME = "ផ្ទះជួលម៉ាក់លីហេង"
 OWNER_INFO = "ម្ចាស់ផ្ទះ៖ វ៉ាងគីមហ៊័រ"
 SHOP_PHONE = "066 399 934"
+SHOP_ADDRESS = ""
 FOOTER_NOTE = "សូមអរគុណសម្រាប់ការស្នាក់នៅ និងការបង់ប្រាក់ទាន់ពេលវេលា!"
 
 CSS = """
-@import url('https://fonts.googleapis.com/css2?family=Battambang:wght@400;700&family=JetBrains+Mono:wght@500;700&family=Kantumruy+Pro:wght@400;500;600;700&family=Moul&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=Kantumruy+Pro:wght@400;500;600;700&family=Moul&display=swap');
 
 :root {
-  --blue: #2563EB;
-  --navy: #1E293B;
-  --blue-soft: #EFF6FF;
-  --blue-border: #BFDBFE;
-  --white: #FFFFFF;
-  --bg: #F8FAFC;
-  --border: #E2E8F0;
+  --navy: #064A85;
+  --text: #222222;
   --muted: #64748B;
+  --white: #FFFFFF;
+  --border: #E5E7EB;
+  --light-blue: #EFF6FF;
   --paid: #16A34A;
-  --paid-bg: #F0FDF4;
-  --paid-border: #BBF7D0;
   --unpaid: #DC2626;
-  --unpaid-bg: #FEF2F2;
-  --unpaid-border: #FECACA;
   --pending: #D97706;
-  --pending-bg: #FFFBEB;
-  --pending-border: #FDE68A;
+}
+
+@page {
+  size: A4 portrait;
+  margin: 0;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
-body {
-  background: var(--bg);
-  padding: 20px;
-  width: 480px;
-  max-width: 100%;
-  margin: 0 auto;
-  color: var(--navy);
-  font-family: 'Kantumruy Pro', 'Noto Sans Khmer', 'Khmer OS Siemreap', 'Leelawadee UI', sans-serif;
-  line-height: 1.7;
+html, body {
+  background: var(--white);
+  color: var(--text);
+  font-family: 'Kantumruy Pro', 'Inter', Arial, 'Noto Sans Khmer', 'Khmer OS Siemreap', sans-serif;
+  font-size: 13.5px;
+  line-height: 1.65;
   -webkit-font-smoothing: antialiased;
 }
 
-.paper {
+.page {
+  width: 794px;
+  min-height: 1123px;
+  margin: 0 auto;
+  padding: 54px 58px 48px;
   background: var(--white);
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
 }
 
-.accent-bar {
-  height: 6px;
-  background: var(--blue);
-}
-
-.content {
-  padding: 24px 24px 26px;
-}
-
-.mono {
-  font-family: 'Battambang', 'JetBrains Mono', 'Noto Sans Khmer', sans-serif;
+.num {
+  font-family: 'Inter', Arial, 'Kantumruy Pro', 'Noto Sans Khmer', sans-serif;
   font-variant-numeric: tabular-nums;
 }
 
-.ref-mono {
-  font-family: 'JetBrains Mono', 'Kantumruy Pro', monospace;
-  font-variant-numeric: tabular-nums;
-}
-
-.center { text-align: center; }
-
-/* Section A: Header */
+/* Header */
 .header {
-  text-align: center;
-  padding-bottom: 18px;
-  border-bottom: 1px solid var(--border);
-}
-
-.shop-name {
-  font-family: 'Moul', 'Kantumruy Pro', 'Noto Sans Khmer', serif;
-  font-size: 21px;
-  font-weight: 400;
-  color: var(--navy);
-  line-height: 1.85;
-}
-
-.owner-line {
-  font-size: 13.5px;
-  color: var(--muted);
-  margin-top: 2px;
-  line-height: 1.7;
-}
-
-.receipt-heading {
-  margin-top: 12px;
-}
-
-.receipt-title {
-  font-size: 17px;
-  font-weight: 700;
-  color: var(--blue);
-  line-height: 1.65;
-}
-
-.receipt-subtitle {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--muted);
-  letter-spacing: 0.08em;
-  margin-top: 1px;
-}
-
-/* Section B: Room & Billing Month Card */
-.info-banner {
-  display: flex;
-  justify-content: space-between;
-  align-items: stretch;
-  gap: 12px;
-  margin-top: 18px;
-  padding: 14px 18px;
-  background: var(--blue-soft);
-  border: 1px solid var(--blue-border);
-  border-radius: 12px;
-}
-
-.info-banner .label {
-  display: block;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  line-height: 1.5;
-}
-
-.info-banner .big-val {
-  display: block;
-  font-family: 'JetBrains Mono', 'Kantumruy Pro', sans-serif;
-  font-size: 22px;
-  font-weight: 700;
-  color: var(--navy);
-  line-height: 1.35;
-  margin-top: 2px;
-}
-
-.align-right { text-align: right; }
-
-/* Section C: Tenant Details */
-.details {
-  margin-top: 16px;
-  padding: 4px 0;
-}
-
-.detail-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 14px;
-  padding: 7px 2px;
-  font-size: 14.5px;
-  line-height: 1.7;
-  border-bottom: 1px solid #F1F5F9;
-}
-
-.detail-row:last-child { border-bottom: none; }
-.detail-row .k { color: var(--muted); font-weight: 400; flex-shrink: 0; }
-.detail-row .v { color: var(--navy); font-weight: 600; text-align: right; word-break: break-word; }
-
-/* Section D: Billing Breakdown */
-.section-label {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--navy);
-  margin: 18px 0 10px;
-  line-height: 1.6;
-}
-
-.items-card {
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 4px 16px;
-  background: var(--white);
-}
-
-.charge-row {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 12px;
-  padding: 13px 0;
-  border-bottom: 1px solid var(--border);
+  gap: 28px;
 }
 
-.charge-row:last-child { border-bottom: none; }
+.brand-name {
+  font-family: 'Moul', 'Kantumruy Pro', 'Noto Sans Khmer', serif;
+  font-size: 19px;
+  font-weight: 400;
+  color: var(--text);
+  line-height: 1.85;
+}
 
-.charge-name {
-  font-size: 15.5px;
+.brand-meta {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.75;
+  margin-top: 4px;
+}
+
+.logo-slot {
+  width: 220px;
+  min-height: 76px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+
+.logo-slot img {
+  max-width: 200px;
+  max-height: 76px;
+  object-fit: contain;
+  display: block;
+}
+
+/* Receipt title (right-aligned, matching reference) */
+.title-block {
+  margin-top: 44px;
+  text-align: right;
+}
+
+.title-km {
+  font-family: 'Kantumruy Pro', 'Noto Sans Khmer', sans-serif;
+  font-size: 28px;
   font-weight: 700;
   color: var(--navy);
+  line-height: 1.5;
+}
+
+.title-en {
+  font-family: 'Inter', Arial, sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--navy);
+  letter-spacing: 0.14em;
+  margin-top: 2px;
+}
+
+/* Tenant & receipt metadata (two columns) */
+.meta-section {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 32px;
+  margin-top: 32px;
+}
+
+.meta-left {
+  flex: 1;
+  min-width: 0;
+}
+
+.field-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--navy);
+  line-height: 1.55;
+}
+
+.tenant-name {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text);
+  margin-top: 2px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.meta-line {
+  font-size: 13px;
+  color: var(--text);
+  margin-top: 3px;
+  line-height: 1.65;
+}
+
+.room-row {
+  margin-top: 12px;
+}
+
+.room-value {
+  font-family: 'Inter', Arial, 'Kantumruy Pro', sans-serif;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+  margin-top: 1px;
+}
+
+.meta-right {
+  width: 315px;
+  flex-shrink: 0;
+  border-collapse: collapse;
+}
+
+.meta-right td {
+  padding: 4px 0;
+  vertical-align: baseline;
+  font-size: 13px;
   line-height: 1.6;
 }
 
-.charge-detail {
-  font-size: 13px;
+.meta-right td.k {
+  color: var(--navy);
+  font-weight: 700;
+  font-size: 12px;
+  text-align: right;
+  padding-right: 16px;
+  white-space: nowrap;
+}
+
+.meta-right td.v {
+  color: var(--text);
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Traditional invoice billing table */
+.billing-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 40px;
+}
+
+.billing-table thead tr {
+  background: var(--navy);
+}
+
+.billing-table th {
+  color: var(--white);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 11px 12px;
+  text-align: left;
+  letter-spacing: 0.02em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.billing-table th.num-col,
+.billing-table td.num-col {
+  text-align: right;
+}
+
+.billing-table th.qty-col,
+.billing-table td.qty-col {
+  text-align: left;
+  width: 108px;
+  white-space: nowrap;
+}
+
+.billing-table th.price-col,
+.billing-table td.price-col {
+  width: 138px;
+  white-space: nowrap;
+}
+
+.billing-table th.amt-col,
+.billing-table td.amt-col {
+  width: 148px;
+  white-space: nowrap;
+}
+
+.billing-table tbody td {
+  padding: 16px 12px;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+  font-size: 13.5px;
+  color: var(--text);
+  background: var(--white);
+  line-height: 1.65;
+}
+
+.billing-table tbody tr:last-child td {
+  border-bottom: 1.5px solid var(--navy);
+}
+
+.desc-title {
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.65;
+}
+
+.desc-sub {
+  font-size: 12px;
   color: var(--muted);
   margin-top: 2px;
   line-height: 1.6;
 }
 
-.charge-amount {
-  font-size: 17px;
-  font-weight: 700;
-  white-space: nowrap;
-  text-align: right;
-  line-height: 1.6;
-}
-
-.amt-rent { color: var(--navy); }
-.amt-water { color: var(--blue); }
-.amt-elec { color: var(--pending); }
-
-/* Section E: Payment Summary */
-.summary-card {
-  margin-top: 18px;
-  padding: 16px 18px;
-  background: var(--blue-soft);
-  border: 1.5px solid var(--blue-border);
-  border-left: 4px solid var(--blue);
-  border-radius: 12px;
-}
-
-.sum-row {
+/* Right-aligned payment summary */
+.summary-wrap {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 10px;
-  font-size: 14px;
-  line-height: 1.75;
-  color: var(--navy);
-  padding: 2px 0;
+  justify-content: flex-end;
+  margin-top: 10px;
 }
 
-.sum-row .k { color: var(--muted); font-weight: 500; }
-.sum-row .v { font-weight: 700; white-space: nowrap; text-align: right; }
-
-.summary-divider {
-  border: none;
-  border-top: 1px dashed var(--blue-border);
-  margin: 12px 0 10px;
+.summary-table {
+  width: 340px;
+  border-collapse: collapse;
 }
 
-.due-block {
-  text-align: center;
+.summary-table td {
+  padding: 9px 10px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text);
 }
 
-.due-label {
-  font-size: 14px;
+.summary-table td.v {
+  text-align: right;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.summary-table tr.total-row {
+  background: var(--light-blue);
+}
+
+.summary-table tr.total-row td {
+  border-top: 1.5px solid var(--navy);
+  border-bottom: 1.5px solid var(--navy);
   color: var(--navy);
-  line-height: 1.6;
-}
-
-.due-value {
-  font-size: 23px;
   font-weight: 700;
-  color: var(--blue);
-  line-height: 1.45;
-  margin-top: 2px;
+  font-size: 14.5px;
+  padding: 11px 10px;
 }
 
-.due-value.PAID { color: var(--paid); }
-
-/* Section F: Payment Status & Footer */
-.status-section {
-  margin-top: 20px;
-  text-align: center;
+/* Payment status (restrained inline indicator) */
+.status-wrap {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
 }
 
-.status-badge {
+.status-line {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 7px 20px;
-  border-radius: 999px;
-  font-size: 14.5px;
+  gap: 8px;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  font-size: 13px;
   font-weight: 700;
-  line-height: 1.6;
-  border: 1.5px solid transparent;
+  line-height: 1.55;
+  background: var(--white);
 }
 
-.status-badge.PAID {
-  color: var(--paid);
-  background: var(--paid-bg);
-  border-color: var(--paid-border);
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
 }
 
-.status-badge.UNPAID {
-  color: var(--unpaid);
-  background: var(--unpaid-bg);
-  border-color: var(--unpaid-border);
+.status-PAID { color: var(--paid); border-color: #BBF7D0; }
+.status-PAID .status-dot { background: var(--paid); }
+.status-UNPAID { color: var(--unpaid); border-color: #FECACA; }
+.status-UNPAID .status-dot { background: var(--unpaid); }
+.status-PENDING { color: var(--pending); border-color: #FDE68A; }
+.status-PENDING .status-dot { background: var(--pending); }
+
+/* Footer pushed cleanly to bottom of A4 page */
+.footer {
+  margin-top: auto;
+  padding-top: 28px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 28px;
 }
 
-.status-badge.PENDING {
-  color: var(--pending);
-  background: var(--pending-bg);
-  border-color: var(--pending-border);
+.notes {
+  flex: 1;
+  min-width: 0;
 }
 
-.barcode-wrap {
-  margin-top: 18px;
-  padding-top: 16px;
-  border-top: 1px dashed var(--border);
+.notes-text {
+  font-size: 13px;
+  color: var(--text);
+  margin-top: 5px;
+  line-height: 1.75;
+}
+
+.notes-contact {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 8px;
+  line-height: 1.65;
+}
+
+.barcode-box {
+  text-align: right;
+  flex-shrink: 0;
 }
 
 .barcode {
-  display: flex;
-  justify-content: center;
+  display: inline-flex;
   align-items: stretch;
   height: 30px;
 }
 
 .barcode i {
   display: block;
-  background: var(--navy);
-  border-radius: 1px;
+  background: var(--text);
 }
 
 .receipt-ref {
-  font-size: 12px;
+  font-family: 'Inter', Arial, monospace;
+  font-size: 11.5px;
   color: var(--muted);
-  margin-top: 6px;
-  letter-spacing: 0.03em;
-}
-
-.footer-note {
-  font-size: 12.5px;
-  color: var(--muted);
-  margin-top: 10px;
-  line-height: 1.7;
+  margin-top: 5px;
+  letter-spacing: 0.04em;
 }
 
 @media print {
-  body { background: var(--white); padding: 0; width: 100%; }
-  .paper { border: none; border-radius: 0; }
+  html, body { width: 210mm; min-height: 297mm; margin: 0; padding: 0; }
+  .page { width: 210mm; min-height: 297mm; margin: 0; }
+}
+
+@media screen and (max-width: 820px) {
+  body { overflow-x: auto; }
 }
 """
 
@@ -362,124 +422,185 @@ def _khr(v: int) -> str:
 def _barcode(text: str) -> str:
     """Decorative only; not scannable."""
     bars = []
-    for i, ch in enumerate((text * 2)[:58]):
-        width = 2 if (ord(ch) + i) % 3 == 0 else 4 if (ord(ch) + i) % 5 == 0 else 1
+    for i, ch in enumerate((text * 2)[:52]):
+        width = 2 if (ord(ch) + i) % 3 == 0 else 3 if (ord(ch) + i) % 5 == 0 else 1
         bars.append(f'<i style="width:{width}px;margin-right:{2 + i % 2}px"></i>')
     return "".join(bars)
 
 
-def _detail_row(label: str, value: str, mono: bool = False) -> str:
-    cls = "v mono" if mono else "v"
-    return f'<div class="detail-row"><span class="k">{label}</span><span class="{cls}">{value}</span></div>'
-
-
-def _charge_row(name: str, detail: str, amount: str, amt_cls: str) -> str:
-    return (
-        '<div class="charge-row">'
-        f'<div><div class="charge-name">{name}</div><div class="charge-detail">{detail}</div></div>'
-        f'<div class="charge-amount mono {amt_cls}">{amount}</div>'
-        '</div>'
-    )
-
-
-def _sum_row(label: str, value: str) -> str:
-    return f'<div class="sum-row"><span class="k">{label}</span><span class="v mono">{value}</span></div>'
+def _load_logo_data_uri(logo_path: str | Path | None = None) -> str:
+    raw = str(logo_path) if logo_path is not None else os.getenv("RECEIPT_LOGO_PATH", "").strip()
+    if not raw:
+        return ""
+    path = Path(raw)
+    if not path.is_file():
+        return ""
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 def _status_meta(raw_status: str) -> tuple[str, str]:
     status = str(raw_status or "").strip().upper()
     if status == "PAID":
-        return "PAID", "🟢 បានបង់ (PAID)"
+        return "PAID", "បានបង់ (PAID)"
     if status == "PENDING":
-        return "PENDING", "🟠 កំពុងរង់ចាំ (PENDING)"
-    return "UNPAID", "🔴 មិនទាន់បង់ (UNPAID)"
+        return "PENDING", "កំពុងរង់ចាំ (PENDING)"
+    return "UNPAID", "មិនទាន់បង់ (UNPAID)"
 
 
-def build_receipt_html(inv: dict[str, Any]) -> str:
+def build_receipt_html(inv: dict[str, Any], logo_path: str | Path | None = None) -> str:
     status_cls, status_label = _status_meta(inv.get("status", "UNPAID"))
     due_usd = max(0.0, round(inv["total_usd"] - inv["paid_usd"], 2))
     due_khr = max(0, inv["total_khr"] - inv["paid_khr"])
     esc = {k: html.escape(str(v)) for k, v in inv.items()}
 
-    details_html = (
-        _detail_row("អ្នកជួល", esc["tenant_name"])
-        + _detail_row("ទូរស័ព្ទ", esc["tenant_phone"], mono=True)
-        + _detail_row("ថ្ងៃចេញវិក្កយបត្រ", esc["issue_date"], mono=True)
-    )
-    if status_cls == "PAID" and inv.get("paid_at"):
-        details_html += _detail_row("ថ្ងៃបង់ប្រាក់", esc["paid_at"], mono=True)
+    logo_uri = _load_logo_data_uri(logo_path)
+    logo_html = f'<img src="{logo_uri}" alt="Logo">' if logo_uri else ""
 
-    items_html = (
-        _charge_row("ថ្លៃបន្ទប់", "ប្រចាំខែ", _usd(inv["rent_usd"]), "amt-rent")
-        + _charge_row(
-            "ថ្លៃទឹក",
-            f"{_khr(inv['water_rate_khr'])} × {inv['occupants']} នាក់",
-            _khr(inv["water_total_khr"]),
-            "amt-water",
-        )
-        + _charge_row(
-            "ថ្លៃភ្លើង",
-            f"{inv['prev_meter']} → {inv['curr_meter']} = {inv['elec_kwh']} kWh × {_khr(inv['elec_rate_khr'])}",
-            _khr(inv["elec_total_khr"]),
-            "amt-elec",
-        )
+    addr_line = f'<div>{html.escape(SHOP_ADDRESS)}</div>' if SHOP_ADDRESS else ""
+    paid_date_row = (
+        f'<tr><td class="k">ថ្ងៃបង់ប្រាក់ / PAID DATE</td><td class="v num">{esc["paid_at"]}</td></tr>'
+        if status_cls == "PAID" and inv.get("paid_at")
+        else ""
+    )
+    phone_line = (
+        f'<div class="meta-line">ទូរស័ព្ទ៖ <span class="num">{esc["tenant_phone"]}</span></div>'
+        if inv.get("tenant_phone") and inv["tenant_phone"] != "---"
+        else ""
     )
 
     due_combined = f"{_usd(due_usd)} + {_khr(due_khr)}"
     return f"""<!DOCTYPE html>
 <html lang="km">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><style>{CSS}</style></head>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0">
+  <style>{CSS}</style>
+</head>
 <body>
-  <div class="paper">
-    <div class="accent-bar"></div>
-    <div class="content">
-      <div class="header">
-        <h1 class="shop-name">{SHOP_NAME}</h1>
-        <div class="owner-line">{OWNER_INFO} | ទូរស័ព្ទ៖ <span class="mono">{SHOP_PHONE}</span></div>
-        <div class="receipt-heading">
-          <div class="receipt-title">បង្កាន់ដៃបង់ប្រាក់</div>
-          <div class="receipt-subtitle">PAYMENT RECEIPT</div>
+  <div class="page">
+    <div class="header">
+      <div>
+        <h1 class="brand-name">{html.escape(SHOP_NAME)}</h1>
+        <div class="brand-meta">
+          {addr_line}
+          <div>{html.escape(OWNER_INFO)}</div>
+          <div>ទូរស័ព្ទ៖ <span class="num">{html.escape(SHOP_PHONE)}</span></div>
         </div>
       </div>
+      <div class="logo-slot">{logo_html}</div>
+    </div>
 
-      <div class="info-banner">
-        <div>
-          <span class="label">បន្ទប់ / ROOM</span>
-          <span class="big-val">{esc['room_no']}</span>
-        </div>
-        <div class="align-right">
-          <span class="label">ខែសម្រាប់បង់ / BILLING MONTH</span>
-          <span class="big-val">{esc['billing_month']}</span>
-        </div>
-      </div>
+    <div class="title-block">
+      <div class="title-km">បង្កាន់ដៃបង់ប្រាក់</div>
+      <div class="title-en">RENT RECEIPT</div>
+    </div>
 
-      <div class="details">
-        {details_html}
-      </div>
-
-      <div class="section-label">បញ្ជីលម្អិតថ្លៃសេវា</div>
-      <div class="items-card">
-        {items_html}
-      </div>
-
-      <div class="summary-card">
-        {_sum_row("សរុបទឹកប្រាក់ (USD)", _usd(inv['total_usd']))}
-        {_sum_row("សរុបរៀល (ទឹក + ភ្លើង)", _khr(inv['total_khr']))}
-        {_sum_row("បានបង់", f"{_usd(inv['paid_usd'])} + {_khr(inv['paid_khr'])}")}
-        <hr class="summary-divider">
-        <div class="due-block">
-          <div class="due-label">នៅសល់ត្រូវបង់</div>
-          <div class="due-value mono {status_cls}">{due_combined}</div>
+    <div class="meta-section">
+      <div class="meta-left">
+        <div class="field-label">អ្នកជួល</div>
+        <div class="tenant-name">{esc['tenant_name']}</div>
+        {phone_line}
+        <div class="room-row">
+          <div class="field-label">បន្ទប់ / ROOM</div>
+          <div class="room-value">{esc['room_no']}</div>
         </div>
       </div>
+      <table class="meta-right">
+        <tr>
+          <td class="k">លេខបង្កាន់ដៃ / RECEIPT NO.</td>
+          <td class="v num">{esc['receipt_no']}</td>
+        </tr>
+        <tr>
+          <td class="k">ខែសម្រាប់បង់ / BILLING MONTH</td>
+          <td class="v num">{esc['billing_month']}</td>
+        </tr>
+        <tr>
+          <td class="k">ថ្ងៃចេញវិក្កយបត្រ / RECEIPT DATE</td>
+          <td class="v num">{esc['issue_date']}</td>
+        </tr>
+        {paid_date_row}
+      </table>
+    </div>
 
-      <div class="status-section">
-        <span class="status-badge {status_cls}">{status_label}</span>
-        <div class="barcode-wrap">
-          <div class="barcode">{_barcode(inv['receipt_no'])}</div>
-          <div class="receipt-ref ref-mono">{esc['receipt_no']}</div>
-          <div class="footer-note">{FOOTER_NOTE}</div>
-        </div>
+    <table class="billing-table">
+      <thead>
+        <tr>
+          <th class="qty-col">បរិមាណ / QTY</th>
+          <th>បរិយាយ / DESCRIPTION</th>
+          <th class="num-col price-col">តម្លៃឯកតា / UNIT PRICE</th>
+          <th class="num-col amt-col">សរុប / AMOUNT</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="qty-col num">1</td>
+          <td>
+            <div class="desc-title">ថ្លៃបន្ទប់ / Monthly Room Rent</div>
+            <div class="desc-sub">ប្រចាំខែ {esc['billing_month']}</div>
+          </td>
+          <td class="num-col price-col num">{_usd(inv['rent_usd'])}</td>
+          <td class="num-col amt-col num">{_usd(inv['rent_usd'])}</td>
+        </tr>
+        <tr>
+          <td class="qty-col num">{inv['occupants']} នាក់</td>
+          <td>
+            <div class="desc-title">ថ្លៃទឹក / Water Charge</div>
+            <div class="desc-sub num">{_khr(inv['water_rate_khr'])} × {inv['occupants']} នាក់</div>
+          </td>
+          <td class="num-col price-col num">{_khr(inv['water_rate_khr'])}</td>
+          <td class="num-col amt-col num">{_khr(inv['water_total_khr'])}</td>
+        </tr>
+        <tr>
+          <td class="qty-col num">{inv['elec_kwh']} kWh</td>
+          <td>
+            <div class="desc-title">ថ្លៃភ្លើង / Electricity Charge</div>
+            <div class="desc-sub num">កុងទ័រ៖ {inv['prev_meter']} → {inv['curr_meter']} = {inv['elec_kwh']} kWh × {_khr(inv['elec_rate_khr'])}</div>
+          </td>
+          <td class="num-col price-col num">{_khr(inv['elec_rate_khr'])}</td>
+          <td class="num-col amt-col num">{_khr(inv['elec_total_khr'])}</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="summary-wrap">
+      <table class="summary-table">
+        <tr>
+          <td>សរុបទឹកប្រាក់ (USD)</td>
+          <td class="v num">{_usd(inv['total_usd'])}</td>
+        </tr>
+        <tr>
+          <td>សរុបប្រាក់រៀល (ទឹក + ភ្លើង)</td>
+          <td class="v num">{_khr(inv['total_khr'])}</td>
+        </tr>
+        <tr>
+          <td>បានបង់</td>
+          <td class="v num">{_usd(inv['paid_usd'])} + {_khr(inv['paid_khr'])}</td>
+        </tr>
+        <tr class="total-row">
+          <td>នៅសល់ត្រូវបង់</td>
+          <td class="v num">{due_combined}</td>
+        </tr>
+      </table>
+    </div>
+
+    <div class="status-wrap">
+      <span class="status-line status-{status_cls}">
+        <span class="status-dot"></span>
+        <span>{status_label}</span>
+      </span>
+    </div>
+
+    <div class="footer">
+      <div class="notes">
+        <div class="field-label">កំណត់ចំណាំ / NOTES</div>
+        <div class="notes-text">{html.escape(FOOTER_NOTE)}</div>
+        <div class="notes-contact">{html.escape(OWNER_INFO)} | ទូរស័ព្ទ៖ <span class="num">{html.escape(SHOP_PHONE)}</span></div>
+      </div>
+      <div class="barcode-box">
+        <div class="barcode">{_barcode(inv['receipt_no'])}</div>
+        <div class="receipt-ref">{esc['receipt_no']}</div>
       </div>
     </div>
   </div>
@@ -510,13 +631,28 @@ class ReceiptRenderer:
             await self._pw.stop()
         self._browser = self._pw = None
 
-    async def render_png(self, invoice: dict[str, Any]) -> bytes:
+    async def _open_receipt_page(self, invoice: dict[str, Any]):
         await self.start()
-        page = await self._browser.new_page(viewport={"width": 480, "height": 900},
+        page = await self._browser.new_page(viewport={"width": 794, "height": 1123},
                                             device_scale_factor=2)
+        await page.set_content(build_receipt_html(invoice), wait_until="networkidle")
+        await page.evaluate("document.fonts.ready.then(() => true)")
+        return page
+
+    async def render_png(self, invoice: dict[str, Any]) -> bytes:
+        page = await self._open_receipt_page(invoice)
         try:
-            await page.set_content(build_receipt_html(invoice), wait_until="networkidle")
-            await page.evaluate("document.fonts.ready.then(() => true)")
-            return await page.locator("body").screenshot(type="png")
+            return await page.locator(".page").screenshot(type="png")
+        finally:
+            await page.close()
+
+    async def render_pdf(self, invoice: dict[str, Any]) -> bytes:
+        page = await self._open_receipt_page(invoice)
+        try:
+            return await page.pdf(
+                format="A4",
+                print_background=True,
+                margin={"top": "0mm", "right": "0mm", "bottom": "0mm", "left": "0mm"},
+            )
         finally:
             await page.close()

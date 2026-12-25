@@ -565,29 +565,38 @@ def test_receipt_html_sections_statuses_and_escaping():
     unpaid_html = receipt.build_receipt_html(inv)
     for expected in (
         "បង្កាន់ដៃបង់ប្រាក់",
-        "PAYMENT RECEIPT",
+        "RENT RECEIPT",
         "បន្ទប់ / ROOM",
+        "លេខបង្កាន់ដៃ / RECEIPT NO.",
         "ខែសម្រាប់បង់ / BILLING MONTH",
+        "ថ្ងៃចេញវិក្កយបត្រ / RECEIPT DATE",
+        "បរិមាណ / QTY",
+        "បរិយាយ / DESCRIPTION",
+        "តម្លៃឯកតា / UNIT PRICE",
+        "សរុប / AMOUNT",
+        "ថ្លៃបន្ទប់ / Monthly Room Rent",
+        "ថ្លៃទឹក / Water Charge",
+        "ថ្លៃភ្លើង / Electricity Charge",
         "A02",
         "2026-12",
         "Sok &amp; &lt;Dara&gt;",
         "5,000 ៛ × 2 នាក់",
         "1960 → 1965 = 5 kWh × 1,500 ៛",
         "សរុបទឹកប្រាក់ (USD)",
-        "សរុបរៀល (ទឹក + ភ្លើង)",
+        "សរុបប្រាក់រៀល (ទឹក + ភ្លើង)",
         "នៅសល់ត្រូវបង់",
         "$30.00 + 17,500 ៛",
-        "🔴 មិនទាន់បង់ (UNPAID)",
+        "មិនទាន់បង់ (UNPAID)",
         inv["receipt_no"],
     ):
         assert expected in unpaid_html
 
     pending_html = receipt.build_receipt_html({**inv, "status": "PENDING"})
-    assert "🟠 កំពុងរង់ចាំ (PENDING)" in pending_html
+    assert "កំពុងរង់ចាំ (PENDING)" in pending_html
 
     paid = db.mark_invoice_paid(inv["id"])
     paid_html = receipt.build_receipt_html(paid)
-    assert "🟢 បានបង់ (PAID)" in paid_html
+    assert "បានបង់ (PAID)" in paid_html
     assert "ថ្ងៃបង់ប្រាក់" in paid_html
     assert "$0.00 + 0 ៛" in paid_html
 
